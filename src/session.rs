@@ -982,11 +982,8 @@ impl PeerSession {
         self
     }
 
-    /// The protocol this headset speaks. USB keeps the 20.x protocol unless it is forced.
+    /// USB and Wi-Fi use the same model hints. Only Wi-Fi can supply a PRC1 fallback.
     pub fn protocol(&self) -> PeerProtocol {
-        if self.sender.is_usb() && self.cfg.protocol == ProtocolMode::Auto {
-            return PeerProtocol::Modern;
-        }
         let model = self
             .hmd_device_info
             .as_ref()
@@ -5450,6 +5447,39 @@ mod peer_version_tests {
             ..Default::default()
         });
         s
+    }
+
+    #[test]
+    fn usb_protocol_tracks_handshake_model_and_respects_overrides() {
+        let (ctrl, _) = mpsc::channel(1);
+        let (video, _) = mpsc::channel(1);
+        let tx = PeerSender::new(ctrl, video, "usb".into(), true);
+        let mut s = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new())
+            .with_rpc_first_dial(true);
+        // USB never uses the TCP PRC1 fallback, including before identification.
+        assert_eq!(s.protocol(), PeerProtocol::Modern);
+        for (name, expected) in [
+            ("A9210", PeerProtocol::Connect10),
+            ("PICO 4", PeerProtocol::Connect10),
+            ("PICO 4 Pro", PeerProtocol::Connect10),
+            ("swan", PeerProtocol::Modern),
+            ("unknown", PeerProtocol::Modern),
+        ] {
+            s.hmd_device_info = Some(DeviceInfo {
+                device_name: name.into(),
+                ..Default::default()
+            });
+            s.cfg.protocol = ProtocolMode::Auto;
+            assert_eq!(s.protocol(), expected, "{name}");
+            assert_eq!(
+                s.cfg.video_packet_format(s.protocol()) == VideoPacketFormat::Pico4Dynamic,
+                expected == PeerProtocol::Connect10
+            );
+            s.cfg.protocol = ProtocolMode::Modern;
+            assert_eq!(s.protocol(), PeerProtocol::Modern);
+            s.cfg.protocol = ProtocolMode::Connect10;
+            assert_eq!(s.protocol(), PeerProtocol::Connect10);
+        }
     }
 
     fn everything_on() -> ServerConfig {
