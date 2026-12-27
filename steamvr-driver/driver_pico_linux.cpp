@@ -3201,6 +3201,10 @@ private:
             if (id_props.deviceLUIDValid) {
                 std::memcpy(&adapter_luid_, id_props.deviceLUID, sizeof(adapter_luid_));
                 has_luid_ = true;
+            } else {
+                // Linux fallback: SteamVR's convention is the low 8 bytes of deviceUUID.
+                std::memcpy(&adapter_luid_, id_props.deviceUUID, sizeof(adapter_luid_));
+                has_luid_ = true;
             }
             std::memcpy(vk_uuid_, id_props.deviceUUID, 16);
             has_uuid_ = true;
