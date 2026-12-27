@@ -349,7 +349,10 @@ impl PeerSender {
 
     pub(crate) fn video_counts(&self, channel: u8) -> (u64, u64) {
         let (frames, bytes) = &self.video_stats[channel as usize];
-        (frames.load(Ordering::Relaxed), bytes.load(Ordering::Relaxed))
+        (
+            frames.load(Ordering::Relaxed),
+            bytes.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -1142,7 +1145,10 @@ fn spawn_tcp_transport_internal(
     });
 
     (
-        PeerSender { local_addr, ..PeerSender::new_managed(ctrl_tx, video_queue, addr_str, resync_rx) },
+        PeerSender {
+            local_addr,
+            ..PeerSender::new_managed(ctrl_tx, video_queue, addr_str, resync_rx)
+        },
         in_rx,
     )
 }

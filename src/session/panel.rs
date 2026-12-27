@@ -1,5 +1,13 @@
+//! `UpdateStreamingStatisticsEvent` for the headset's performance panel.
 use super::*;
+use crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData;
+use std::net::SocketAddr;
+
 mod nvml;
+
+/// The official client's period.
+pub(super) const PERIOD: Duration = Duration::from_secs(2);
+
 #[derive(Default)]
 pub(super) struct PanelStats {
     sample: Option<(Instant, HashMap<Vec<u8>, (u8, u64, u64)>)>,
@@ -8,19 +16,56 @@ pub(super) struct PanelStats {
 }
 
 impl PeerSession {
+    /// Official PICO Connect 20.6.7 only sends this while SteamVR is streaming, with the GPU,
+    /// power and network fields. 10.6 headsets also get the per-stream rates.
     pub(super) fn publish_stream_statistics(&mut self) -> anyhow::Result<()> {
-        use crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData;
         let now = Instant::now();
-        if !self.app_connected || (self.active_vr.is_none() && self.active_desktop.is_empty()) {
+        if !self.app_connected || self.active_vr.is_none() {
             self.panel.sample = None;
             self.panel.monitor = None;
             return Ok(());
         }
-        if self.panel.sample.is_none() {
-            self.panel.monitor = nvml::Monitor::for_sole_nvidia_gpu();
+        if self.panel.monitor.is_none() {
+            self.panel.monitor = nvml::Monitor::start();
         }
-        let encoder_nvml = self.panel.monitor.as_ref().and_then(|m| m.snapshot());
-        let encoder_nvml = encoder_nvml.as_ref();
+        // Zeros and an empty name when unknown, like the official client.
+        let gpu = self
+            .panel
+            .monitor
+            .as_ref()
+            .and_then(|m| m.snapshot())
+            .unwrap_or_default();
+        let mut payload = UpdateStreamingStatisticsEvent {
+            timestamp_ms: now_ms(),
+            use_wire_network_flag: self.sender.is_usb() || is_wired(self.sender.local_addr),
+            power_cable_plug_flag: host_ac_power_connected(),
+            gpu_total_usage: gpu.gpu_percent as i32,
+            gpu_encode_usage: gpu.encoder_percent as i32,
+            gpu_memory_usage: gpu.vram_percent as i32,
+            gpu_device_type: gpu.name,
+            ..Default::default()
+        };
+        if self.connect10() {
+            payload.video_stream_stats = self.sample_video_streams(now);
+            if payload.video_stream_stats.is_empty() {
+                return Ok(());
+            }
+            payload.auto_bitrate = self.cfg.auto_bitrate;
+            payload.enable_interpolated_frame = self.cfg.asw_enabled;
+        }
+        // APK ProcessPeerUpdateStreamingStatisticsEvent is the verified network handler.
+        // UpdatePerformancePanelDataEvent is handled by a local client interface instead.
+        if let Some(ch) = self.remote_switch_channel {
+            let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &payload);
+            let _ = self
+                .sender
+                .try_send_ctrl(ch, Bytes::from(em.encode_to_vec()))?;
+        }
+        Ok(())
+    }
+
+    /// Frame rate and bitrate of each video stream since the previous call.
+    fn sample_video_streams(&mut self, now: Instant) -> Vec<VideoStreamStatisticData> {
         let current: HashMap<_, _> = self
             .video_tx_channels
             .iter()
@@ -35,11 +80,11 @@ impl PeerSession {
             .collect();
         let Some((previous_at, previous)) = self.panel.sample.replace((now, current.clone()))
         else {
-            return Ok(());
+            return Vec::new();
         };
         let seconds = now.saturating_duration_since(previous_at).as_secs_f64();
         if seconds < 0.25 || seconds > 5.0 {
-            return Ok(());
+            return Vec::new();
         }
         let mut reports = Vec::new();
         for (id, (ch, frames, bytes)) in current {
@@ -74,34 +119,10 @@ impl PeerSession {
             reports.push(report);
         }
         reports.sort_by(|a, b| a.description.cmp(&b.description));
-        if reports.is_empty() {
-            return Ok(());
-        }
-        let payload = UpdateStreamingStatisticsEvent {
-            timestamp_ms: now_ms(),
-            auto_bitrate: self.cfg.auto_bitrate,
-            enable_interpolated_frame: self.cfg.asw_enabled,
-            use_wire_network_flag: self.sender.is_usb() || is_wired(self.sender.local_addr),
-            power_cable_plug_flag: host_ac_power_connected(),
-            video_stream_stats: reports,
-            gpu_total_usage: encoder_nvml.and_then(|g| g.gpu_percent).unwrap_or(0) as i32,
-            gpu_encode_usage: encoder_nvml.and_then(|g| g.encoder_percent).unwrap_or(0) as i32,
-            gpu_memory_usage: encoder_nvml.and_then(|g| g.vram_percent).unwrap_or(0) as i32,
-            gpu_device_type: encoder_nvml.map(|g| g.name.clone()).unwrap_or_default(),
-            ..Default::default()
-        };
-        // APK ProcessPeerUpdateStreamingStatisticsEvent is the verified network handler.
-        // UpdatePerformancePanelDataEvent is handled by a local client interface instead.
-        if let Some(ch) = self.remote_switch_channel {
-            let em = make_event_message(event_types::UPDATE_STREAMING_STATISTICS, &payload);
-            let _ = self
-                .sender
-                .try_send_ctrl(ch, Bytes::from(em.encode_to_vec()))?;
-        }
-        Ok(())
+        reports
     }
 }
-use std::net::SocketAddr;
+
 fn wired_interfaces() -> impl Iterator<Item = if_addrs::Interface> {
     if_addrs::get_if_addrs()
         .unwrap_or_default()
@@ -119,7 +140,7 @@ pub(crate) fn is_wired(local: Option<SocketAddr>) -> bool {
     local.is_some_and(|addr| wired_interfaces().any(|i| i.ip() == addr.ip().to_canonical()))
 }
 fn apply_stream_codec_statistics(
-    report: &mut crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData,
+    report: &mut VideoStreamStatisticData,
     codec: Option<&VideoCodecConfig>,
 ) {
     if let Some(codec) = codec {
@@ -132,7 +153,7 @@ fn apply_stream_codec_statistics(
 #[cfg(test)]
 #[test]
 fn sdk_1067_statistics_use_negotiated_coded_size_and_codec() {
-    let mut report = crate::proto::ps_rpc::pico_connect::VideoStreamStatisticData {
+    let mut report = VideoStreamStatisticData {
         frame_rate: 83,
         bitrate_kbps: 29100,
         ..Default::default()
@@ -284,6 +305,7 @@ async fn publishes_measured_vr_stats_on_remote_control_channel() {
     let (video, _video_rx) = mpsc::channel(1);
     let tx = PeerSender::new(ctrl, video, "test".into(), false);
     let mut session = PeerSession::new(ServerConfig::default(), tx.clone(), VrTrackingHub::new());
+    session.cfg.protocol = ProtocolMode::Connect10;
     session.app_connected = true;
     session.remote_switch_channel = Some(7);
     session.active_vr = Some(ActiveStreamGroup {
@@ -313,4 +335,32 @@ async fn publishes_measured_vr_stats_on_remote_control_channel() {
     let stream = &stats.video_stream_stats[0];
     assert_eq!(stream.description, b"VR eye 1");
     assert_eq!((stream.frame_rate, stream.bitrate_kbps), (1, 8));
+}
+
+/// Fields of official PICO Connect 20.6.7.8, without per-stream data.
+#[cfg(test)]
+#[tokio::test]
+async fn modern_headsets_get_the_official_fields_while_vr_streams() {
+    let (ctrl, mut rx) = mpsc::channel(1);
+    let (video, _video_rx) = mpsc::channel(1);
+    let tx = PeerSender::new(ctrl, video, "test".into(), true);
+    let mut session = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new());
+    session.cfg.auto_bitrate = true;
+    session.cfg.asw_enabled = true;
+    session.app_connected = true;
+    session.remote_switch_channel = Some(7);
+    session.publish_stream_statistics().unwrap();
+    assert!(rx.try_recv().is_err(), "nothing without a VR stream");
+
+    session.active_vr = Some(ActiveStreamGroup {
+        stop_tx: watch::channel(false).0,
+        channels: vec![],
+    });
+    session.publish_stream_statistics().unwrap();
+    let packet = rx.try_recv().unwrap();
+    let event = crate::proto::ps_rpc::EventMessage::decode(packet.payload).unwrap();
+    let stats = UpdateStreamingStatisticsEvent::decode(event.contents.as_slice()).unwrap();
+    assert!(stats.timestamp_ms > 0 && stats.use_wire_network_flag);
+    assert!(stats.video_stream_stats.is_empty());
+    assert!(!stats.auto_bitrate && !stats.enable_interpolated_frame);
 }

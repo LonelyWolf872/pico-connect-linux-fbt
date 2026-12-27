@@ -1,13 +1,14 @@
-//! Optional NVML telemetry sampled off the video path.
+//! Optional NVML telemetry for the performance panel, on its own thread: loading the library
+//! and waking a sleeping laptop GPU can take a while.
 use std::{
-    collections::HashMap,
-    ffi::{CString, c_char, c_void},
-    sync::{Arc, Mutex, OnceLock, Weak},
+    ffi::{c_char, c_void},
+    sync::{Arc, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
+const PERIOD: Duration = Duration::from_secs(1);
+
 type Device = *mut c_void;
-type QueryU32 = unsafe extern "C" fn(Device, *mut u32) -> i32;
 #[repr(C)]
 #[derive(Default)]
 struct Utilization {
@@ -23,217 +24,129 @@ struct Memory {
 }
 
 struct Api {
-    handle_by_uuid: unsafe extern "C" fn(*const c_char, *mut Device) -> i32,
-    device_count: Option<unsafe extern "C" fn(*mut u32) -> i32>,
-    handle_by_index: Option<unsafe extern "C" fn(u32, *mut Device) -> i32>,
-    device_uuid: Option<unsafe extern "C" fn(Device, *mut c_char, u32) -> i32>,
+    device_count: unsafe extern "C" fn(*mut u32) -> i32,
+    handle_by_index: unsafe extern "C" fn(u32, *mut Device) -> i32,
     utilization: Option<unsafe extern "C" fn(Device, *mut Utilization) -> i32>,
     encoder: Option<unsafe extern "C" fn(Device, *mut u32, *mut u32) -> i32>,
-    temperature: Option<unsafe extern "C" fn(Device, u32, *mut u32) -> i32>,
-    power: Option<QueryU32>,
     memory: Option<unsafe extern "C" fn(Device, *mut Memory) -> i32>,
     name: Option<unsafe extern "C" fn(Device, *mut c_char, u32) -> i32>,
 }
 
 impl Api {
+    /// The library stays loaded and initialized for the life of the process.
     fn get() -> Option<&'static Self> {
         static API: OnceLock<Option<Api>> = OnceLock::new();
-        API.get_or_init(|| {
-            // Keep the successfully initialized driver library resident for the
-            // process lifetime. All device monitors share this one NVML init.
-            unsafe {
-                let lib = libc::dlopen(
-                    c"libnvidia-ml.so.1".as_ptr(),
-                    libc::RTLD_NOW | libc::RTLD_LOCAL,
-                );
-                if lib.is_null() {
-                    return None;
-                }
-                macro_rules! symbol {
-                    ($name:expr, $ty:ty) => {{
-                        let ptr = libc::dlsym(lib, $name.as_ptr());
-                        if ptr.is_null() {
-                            None
-                        } else {
-                            Some(std::mem::transmute::<*mut c_void, $ty>(ptr))
-                        }
-                    }};
-                }
-                let init = symbol!(c"nvmlInit_v2", unsafe extern "C" fn() -> i32);
-                let handle_by_uuid = symbol!(
-                    c"nvmlDeviceGetHandleByUUID",
-                    unsafe extern "C" fn(*const c_char, *mut Device) -> i32
-                );
-                let (Some(init), Some(handle_by_uuid)) = (init, handle_by_uuid) else {
-                    libc::dlclose(lib);
-                    return None;
-                };
-                if init() != 0 {
-                    libc::dlclose(lib);
-                    return None;
-                }
-                Some(Self {
-                    handle_by_uuid,
-                    device_count: symbol!(
-                        c"nvmlDeviceGetCount_v2",
-                        unsafe extern "C" fn(*mut u32) -> i32
-                    ),
-                    handle_by_index: symbol!(
-                        c"nvmlDeviceGetHandleByIndex_v2",
-                        unsafe extern "C" fn(u32, *mut Device) -> i32
-                    ),
-                    device_uuid: symbol!(
-                        c"nvmlDeviceGetUUID",
-                        unsafe extern "C" fn(Device, *mut c_char, u32) -> i32
-                    ),
-                    utilization: symbol!(
-                        c"nvmlDeviceGetUtilizationRates",
-                        unsafe extern "C" fn(Device, *mut Utilization) -> i32
-                    ),
-                    encoder: symbol!(
-                        c"nvmlDeviceGetEncoderUtilization",
-                        unsafe extern "C" fn(Device, *mut u32, *mut u32) -> i32
-                    ),
-                    temperature: symbol!(
-                        c"nvmlDeviceGetTemperature",
-                        unsafe extern "C" fn(Device, u32, *mut u32) -> i32
-                    ),
-                    power: symbol!(c"nvmlDeviceGetPowerUsage", QueryU32),
-                    memory: symbol!(
-                        c"nvmlDeviceGetMemoryInfo",
-                        unsafe extern "C" fn(Device, *mut Memory) -> i32
-                    ),
-                    name: symbol!(
-                        c"nvmlDeviceGetName",
-                        unsafe extern "C" fn(Device, *mut c_char, u32) -> i32
-                    ),
-                })
+        API.get_or_init(|| unsafe {
+            let lib = libc::dlopen(
+                c"libnvidia-ml.so.1".as_ptr(),
+                libc::RTLD_NOW | libc::RTLD_LOCAL,
+            );
+            if lib.is_null() {
+                return None;
             }
+            macro_rules! symbol {
+                ($name:expr, $ty:ty) => {{
+                    let ptr = libc::dlsym(lib, $name.as_ptr());
+                    (!ptr.is_null()).then(|| std::mem::transmute::<*mut c_void, $ty>(ptr))
+                }};
+            }
+            let init = symbol!(c"nvmlInit_v2", unsafe extern "C" fn() -> i32)?;
+            let api = Self {
+                device_count: symbol!(
+                    c"nvmlDeviceGetCount_v2",
+                    unsafe extern "C" fn(*mut u32) -> i32
+                )?,
+                handle_by_index: symbol!(
+                    c"nvmlDeviceGetHandleByIndex_v2",
+                    unsafe extern "C" fn(u32, *mut Device) -> i32
+                )?,
+                utilization: symbol!(
+                    c"nvmlDeviceGetUtilizationRates",
+                    unsafe extern "C" fn(Device, *mut Utilization) -> i32
+                ),
+                encoder: symbol!(
+                    c"nvmlDeviceGetEncoderUtilization",
+                    unsafe extern "C" fn(Device, *mut u32, *mut u32) -> i32
+                ),
+                memory: symbol!(
+                    c"nvmlDeviceGetMemoryInfo",
+                    unsafe extern "C" fn(Device, *mut Memory) -> i32
+                ),
+                name: symbol!(
+                    c"nvmlDeviceGetName",
+                    unsafe extern "C" fn(Device, *mut c_char, u32) -> i32
+                ),
+            };
+            (init() == 0).then_some(api)
         })
         .as_ref()
     }
 
+    /// The NVIDIA GPU, if there is exactly one: with several, the one SteamVR uses is unknown.
+    fn sole_device(&self) -> Option<Device> {
+        let mut count = 0;
+        let mut device: Device = std::ptr::null_mut();
+        unsafe {
+            ((self.device_count)(&mut count) == 0
+                && count == 1
+                && (self.handle_by_index)(0, &mut device) == 0
+                && !device.is_null())
+            .then_some(device)
+        }
+    }
+
+    fn device_name(&self, device: Device) -> String {
+        let mut buf = [0u8; 128];
+        match self.name {
+            Some(f) if unsafe { f(device, buf.as_mut_ptr().cast(), buf.len() as u32) } == 0 => {
+                let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
+                String::from_utf8_lossy(&buf[..len]).into_owned()
+            }
+            _ => String::new(),
+        }
+    }
+
     fn sample(&self, device: Device, name: &str) -> GpuSample {
         let mut s = GpuSample {
-            sampled_at: Instant::now(),
             name: name.to_owned(),
-            gpu_percent: None,
-            memory_controller_percent: None,
-            encoder_percent: None,
-            temperature_c: None,
-            power_mw: None,
-            vram_percent: None,
+            ..Default::default()
         };
         unsafe {
-            if let Some(f) = self.utilization {
-                let mut u = Utilization::default();
-                if f(device, &mut u) == 0 {
-                    s.gpu_percent = valid_percent(u.gpu);
-                    s.memory_controller_percent = valid_percent(u.memory);
-                }
+            let mut u = Utilization::default();
+            if self.utilization.is_some_and(|f| f(device, &mut u) == 0) {
+                s.gpu_percent = u.gpu.min(100);
             }
-            if let Some(f) = self.encoder {
-                let (mut usage, mut period) = (0, 0);
-                if f(device, &mut usage, &mut period) == 0 {
-                    s.encoder_percent = valid_percent(usage);
-                }
+            let (mut usage, mut period_us) = (0, 0);
+            if self
+                .encoder
+                .is_some_and(|f| f(device, &mut usage, &mut period_us) == 0)
+            {
+                s.encoder_percent = usage.min(100);
             }
-            if let Some(f) = self.temperature {
-                let mut t = 0;
-                if f(device, 0, &mut t) == 0 && t <= 150 {
-                    s.temperature_c = Some(t);
-                }
-            }
-            if let Some(f) = self.power {
-                let mut p = 0;
-                if f(device, &mut p) == 0 {
-                    s.power_mw = Some(p);
-                }
-            }
-            if let Some(f) = self.memory {
-                let mut m = Memory::default();
-                if f(device, &mut m) == 0 && m.total > 0 && m.used <= m.total {
-                    s.vram_percent =
-                        Some(((u128::from(m.used) * 100) / u128::from(m.total)) as u32);
-                }
+            let mut m = Memory::default();
+            if self.memory.is_some_and(|f| f(device, &mut m) == 0) && m.total > 0 {
+                s.vram_percent = (m.used.min(m.total) as f64 * 100.0 / m.total as f64) as u32;
             }
         }
-        s.sampled_at = Instant::now();
         s
     }
 }
 
-fn valid_percent(v: u32) -> Option<u32> {
-    (v <= 100).then_some(v)
+#[derive(Debug, Clone, Default)]
+pub(super) struct GpuSample {
+    pub(super) name: String,
+    pub(super) gpu_percent: u32,
+    pub(super) encoder_percent: u32,
+    pub(super) vram_percent: u32,
 }
 
-pub(crate) fn nvml_uuid(uuid: [u8; 16]) -> String {
-    let mut result = String::from("GPU-");
-    for (i, b) in uuid.iter().enumerate() {
-        if matches!(i, 4 | 6 | 8 | 10) {
-            result.push('-');
-        }
-        use std::fmt::Write;
-        let _ = write!(result, "{b:02x}");
-    }
-    result
-}
-
-pub(crate) fn parse_nvml_uuid(raw: &str) -> Option<[u8; 16]> {
-    if !raw.is_ascii() || raw.len() != 40 {
-        return None;
-    }
-    let hex: String = raw
-        .strip_prefix("GPU-")?
-        .chars()
-        .filter(|&c| c != '-')
-        .collect();
-    if hex.len() != 32 {
-        return None;
-    }
-    let mut out = [0u8; 16];
-    for (i, slot) in out.iter_mut().enumerate() {
-        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    (out != [0; 16] && nvml_uuid(out).eq_ignore_ascii_case(raw)).then_some(out)
-}
-
-#[derive(Debug, Clone)]
-pub struct GpuSample {
-    pub sampled_at: Instant,
-    pub name: String,
-    pub gpu_percent: Option<u32>,
-    pub memory_controller_percent: Option<u32>,
-    pub encoder_percent: Option<u32>,
-    pub temperature_c: Option<u32>,
-    pub power_mw: Option<u32>,
-    pub vram_percent: Option<u32>,
-}
-
-impl GpuSample {
-    fn fresh(&self) -> bool {
-        self.sampled_at.elapsed() < Duration::from_secs(3)
-    }
-}
-pub(crate) struct Monitor {
-    latest: Mutex<Option<GpuSample>>,
-}
-type Registry = HashMap<[u8; 16], Weak<Monitor>>;
-fn registry() -> &'static Mutex<Registry> {
-    static REGISTRY: OnceLock<Mutex<Registry>> = OnceLock::new();
-    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+/// Samples the GPU until dropped.
+pub(super) struct Monitor {
+    latest: Mutex<Option<(Instant, GpuSample)>>,
 }
 
 impl Monitor {
-    pub(crate) fn for_gpu(uuid: [u8; 16]) -> Option<Arc<Self>> {
-        if std::env::var_os("PICO_DESKTOP_NVML").is_some_and(|v| v == "0") {
-            return None;
-        }
-        let mut devices = registry().lock().ok()?;
-        devices.retain(|_, monitor| monitor.strong_count() > 0);
-        if let Some(existing) = devices.get(&uuid).and_then(Weak::upgrade) {
-            return Some(existing);
-        }
+    pub(super) fn start() -> Option<Arc<Self>> {
         let monitor = Arc::new(Self {
             latest: Mutex::new(None),
         });
@@ -241,78 +154,38 @@ impl Monitor {
         std::thread::Builder::new()
             .name("pico-nvml".into())
             .spawn(move || {
-                // All NVML initialization and calls happen here, outside media threads.
-                let Some(api) = Api::get() else {
+                let Some(api) = Api::get() else { return };
+                let Some(device) = api.sole_device() else {
                     return;
                 };
-                let Ok(uuid) = CString::new(nvml_uuid(uuid)) else {
-                    return;
-                };
-                let mut device: Device = std::ptr::null_mut();
-                if unsafe { (api.handle_by_uuid)(uuid.as_ptr(), &mut device) } != 0
-                    || device.is_null()
-                {
-                    return;
-                }
-                let mut buf = [0u8; 128];
-                let name = if api.name.is_some_and(
-                    |f| unsafe { f(device, buf.as_mut_ptr().cast(), buf.len() as u32) } == 0,
-                ) {
-                    let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-                    String::from_utf8_lossy(&buf[..len]).into_owned()
-                } else {
-                    String::new()
-                };
-                loop {
-                    let Some(monitor) = weak.upgrade() else {
-                        break;
-                    };
+                let name = api.device_name(device);
+                while weak.strong_count() > 0 {
                     let sample = api.sample(device, &name);
-                    if let Ok(mut slot) = monitor.latest.lock() {
-                        *slot = Some(sample);
-                    }
+                    let Some(monitor) = weak.upgrade() else { break };
+                    *monitor.latest.lock().unwrap() = Some((Instant::now(), sample));
                     drop(monitor);
-                    std::thread::sleep(Duration::from_secs(1));
+                    std::thread::sleep(PERIOD);
                 }
             })
             .ok()?;
-        devices.insert(uuid, Arc::downgrade(&monitor));
         Some(monitor)
     }
 
-    /// Start or reuse a monitor when the host has exactly one NVIDIA GPU.
-    /// Used by VR streaming (which encodes inside SteamVR rather than a local
-    /// native desktop worker) without guessing on multi-NVIDIA systems.
-    pub(crate) fn for_sole_nvidia_gpu() -> Option<Arc<Self>> {
-        if std::env::var_os("PICO_DESKTOP_NVML").is_some_and(|v| v == "0") {
-            return None;
-        }
-        let api = Api::get()?;
-        let (count_fn, by_index_fn, uuid_fn) =
-            (api.device_count?, api.handle_by_index?, api.device_uuid?);
-        let mut count = 0u32;
-        if unsafe { count_fn(&mut count) } != 0 || count != 1 {
-            return None;
-        }
-        let mut device: Device = std::ptr::null_mut();
-        if unsafe { by_index_fn(0, &mut device) } != 0 || device.is_null() {
-            return None;
-        }
-        let mut buf = [0u8; 96];
-        if unsafe { uuid_fn(device, buf.as_mut_ptr().cast(), buf.len() as u32) } != 0 {
-            return None;
-        }
-        let len = buf.iter().position(|&b| b == 0).unwrap_or(buf.len());
-        let uuid = parse_nvml_uuid(std::str::from_utf8(&buf[..len]).ok()?)?;
-        Self::for_gpu(uuid)
-    }
-
+    /// The latest sample, unless the driver stopped answering.
     pub(super) fn snapshot(&self) -> Option<GpuSample> {
-        self.latest
-            .try_lock()
-            .ok()?
-            .as_ref()
-            .filter(|s| s.fresh())
-            .cloned()
+        let latest = self.latest.lock().unwrap();
+        let (at, sample) = latest.as_ref()?;
+        (at.elapsed() < PERIOD * 3).then(|| sample.clone())
     }
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "needs an NVIDIA GPU"]
+fn samples_the_local_gpu() {
+    let monitor = Monitor::start().unwrap();
+    std::thread::sleep(PERIOD);
+    let sample = monitor.snapshot().expect("no sample");
+    println!("{sample:?}");
+    assert!(!sample.name.is_empty() && sample.vram_percent > 0);
 }

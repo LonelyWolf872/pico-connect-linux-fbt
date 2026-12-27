@@ -1272,7 +1272,7 @@ impl PeerSession {
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
         let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
-        let mut panel_tick = tokio::time::interval(Duration::from_secs(1));
+        let mut panel_tick = tokio::time::interval(panel::PERIOD);
         panel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dpvr_tick = tokio::time::interval(Duration::from_millis(100));
         dpvr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -3926,7 +3926,11 @@ impl PeerSession {
                 }
             }
             event_types::UPDATE_PERFORMANCE_PANEL_STATE => {
-                if let Ok(ev) = crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelStateEvent::decode(em.contents.as_slice()) {
+                if let Ok(ev) =
+                    crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelStateEvent::decode(
+                        em.contents.as_slice(),
+                    )
+                {
                     self.cfg.performance_panel = ev.open_flag;
                 }
             }
