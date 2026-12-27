@@ -500,12 +500,12 @@ impl ServerConfig {
         ServiceInfo {
             service_id: self.service_id.clone(),
             service_name: "StreamingServiceExternal".to_string(),
-            service_version: "2.5.7.5".to_string(),
+            service_version: "2.5.6.7".to_string(),
             service_type: StreamingServiceType::KStreamingServiceMrExternal as i32,
         }
     }
 
-    /// Official PICO Connect v20.7.5 `PICOConnectAppInfo` schema:
+    /// Official PICO Connect v20.6.7 `PICOConnectAppInfo` schema (verified from Electron `app.asar`):
     /// `app_version_code: 10`, `platform_type: "win32" | "darwin"`, `memory_size: "<N> GB"`.
     pub fn app_info(&self) -> PicoConnectAppInfo {
         let platform_type = if self.device_os_type.eq_ignore_ascii_case("Windows") {
@@ -2777,15 +2777,20 @@ impl PeerSession {
                         self.sender.peer_addr()
                     ),
                 );
+                let app_info = self
+                    .cfg
+                    .peer_app_info(self.protocol(), self.hmd_service_version.as_deref());
+                info!(
+                    advertised = %app_info.app_version_name,
+                    hmd_service_version = ?self.hmd_service_version,
+                    "PICO Connect version reported to the headset"
+                );
                 let resp = ApplyConnectPermissionResponse {
                     result: ok_result(),
                     device_info: Some(self.cfg.local_device_info()),
                     connection_type: self.connection_type() as i32,
                     state_type: PicoConnectStateType::KPicoConnectStateIdle as i32,
-                    app_info: Some(
-                        self.cfg
-                            .peer_app_info(self.protocol(), self.hmd_service_version.as_deref()),
-                    ),
+                    app_info: Some(app_info),
                     config_json_string: self.cfg.connection_config_json(self.dp_announced),
                 };
                 self.reply_event(
@@ -5989,7 +5994,7 @@ mod peer_version_tests {
         assert_eq!(
             cfg.peer_app_info(PeerProtocol::Modern, None)
                 .app_version_name,
-            "20.7.5.1"
+            "20.6.7.8"
         );
         assert_eq!(
             cfg.peer_app_info(PeerProtocol::Modern, Some("2.5.7.5"))

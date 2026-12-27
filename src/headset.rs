@@ -151,7 +151,7 @@ impl PeerProtocol {
     /// their own version (`PSSDeviceContainer.Companion` in the headset app).
     pub fn app_version_name(self) -> &'static str {
         match self {
-            Self::Modern => "20.7.5.1",
+            Self::Modern => "20.6.7.8",
             Self::Connect10 => "10.6.7",
         }
     }
@@ -317,13 +317,13 @@ mod tests {
             Connect10
         );
         assert!(Connect10.app_version_name().starts_with("10.6."));
-        assert!(Modern.app_version_name().starts_with("20.7."));
+        assert!(Modern.app_version_name().starts_with("20.6."));
     }
 
     #[test]
     fn modern_version_matches_hmd_service_version() {
         use PeerProtocol::*;
-        assert_eq!(Modern.app_version_name_for_service(None), "20.7.5.1");
+        assert_eq!(Modern.app_version_name_for_service(None), "20.6.7.8");
         assert_eq!(
             Modern.app_version_name_for_service(Some("2.5.7.5")),
             "20.7.5.1"
