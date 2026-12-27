@@ -825,6 +825,36 @@ pub fn spawn_desktop_video_streamer(
     });
 }
 
+/// A frame that did not fit the send queue. Every later frame refers to it, so the picture stays
+/// broken until the next IDR; NVENC streams have none of their own and must ask for one.
+#[derive(Default)]
+pub(crate) struct LostFrame {
+    idr_at: Option<Instant>,
+}
+
+impl LostFrame {
+    /// A frame was lost, or a keyframe request came too soon after the last IDR: ask for one
+    /// once the queue had time to drain, at most every 250 ms.
+    pub(crate) fn record(&mut self, last_idr: Instant) {
+        let earliest = Instant::now() + Duration::from_millis(100);
+        self.idr_at
+            .get_or_insert(earliest.max(last_idr + Duration::from_millis(250)));
+    }
+
+    /// An IDR was requested. If that one is lost too, `record` asks again.
+    pub(crate) fn clear(&mut self) {
+        self.idr_at = None;
+    }
+
+    /// Completes when the IDR is due; never without a lost frame.
+    pub(crate) async fn due(&self) {
+        match self.idr_at {
+            Some(at) => tokio::time::sleep_until(at.into()).await,
+            None => std::future::pending().await,
+        }
+    }
+}
+
 /// Frame pacing of an encoded desktop stream, logged every 10 s (compare with the headset's
 /// `[VIDEO_DECODE] input_interval_ms_*` statistics).
 #[derive(Default)]
@@ -1608,7 +1638,9 @@ async fn run_gstreamer_pipewire_capture(
         None
     };
     // GPU-resident DMA-BUF -> GL -> NVENC; turned off for this stream if it yields no frames.
-    let mut nv_zero_copy = direct_gst_nvenc.is_some();
+    // `PICO_DESKTOP_ZERO_COPY=0` skips it, to tell capture faults from encoder faults.
+    let mut nv_zero_copy = direct_gst_nvenc.is_some()
+        && std::env::var("PICO_DESKTOP_ZERO_COPY").as_deref() != Ok("0");
     let mut framed_output =
         direct_gst_nvenc.is_some_and(|enc| enc.parser.is_some()) && gst_element_available("gdppay");
     let cuda_scale = direct_gst_nvenc.is_some() && gst_element_available("cudaconvertscale");
@@ -1771,6 +1803,7 @@ async fn run_gstreamer_pipewire_capture(
 
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
             let mut gdp = GdpFrames::default();
+            let mut lost = LostFrame::default();
             let mut buf = vec![0u8; 64 * 1024];
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
@@ -1795,11 +1828,19 @@ async fn run_gstreamer_pipewire_capture(
                         target_missing = true;
                         break;
                     }
+                    _ = lost.due() => {
+                        lost.clear();
+                        last_kf_restart = Instant::now();
+                        if let Some(c) = control.as_mut() && c.write_all(b"k").await.is_ok() {
+                            info!(display = %display_id, "video frame lost before sending -> forcing an IDR");
+                        }
+                    }
                     Some(()) = keyframe_rx.recv() => {
                         // A newly started encoder already begins with a keyframe. Initial
                         // channel negotiation can arrive while the portal is still starting.
                         if frames_this_run != 0 && last_kf_restart.elapsed() >= Duration::from_millis(250) {
                             last_kf_restart = Instant::now();
+                            lost.clear();
                             let asked = match control.as_mut() {
                                 Some(c) => c.write_all(b"k").await.is_ok(),
                                 None => false,
@@ -1811,6 +1852,8 @@ async fn run_gstreamer_pipewire_capture(
                                 restart_for_keyframe = true;
                                 break;
                             }
+                        } else if frames_this_run != 0 {
+                            lost.record(last_kf_restart);
                         }
                     }
                     res = stdout.read(&mut buf) => {
@@ -1848,7 +1891,9 @@ async fn run_gstreamer_pipewire_capture(
                                         );
                                     }
                                     let bytes = pkt.len();
-                                    sender.try_send_video(ch, pkt);
+                                    if !sender.try_send_video(ch, pkt) {
+                                        lost.record(last_kf_restart);
+                                    }
                                     frame_index = frame_index.wrapping_add(1);
                                     frames_this_run += 1;
                                     pacing.frame(bytes, &display_id);
@@ -2330,6 +2375,24 @@ impl Reconnect {
 #[cfg(test)]
 mod direct_screencopy_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_lost_frame_gets_one_idr_after_the_cooldown() {
+        let soon = |l: &LostFrame| l.idr_at.map(|t| t.saturating_duration_since(Instant::now()));
+        let mut lost = LostFrame::default();
+        assert!(soon(&lost).is_none());
+        lost.record(Instant::now() - Duration::from_secs(5));
+        assert!(soon(&lost).unwrap() <= Duration::from_millis(100));
+        tokio::time::timeout(Duration::from_secs(5), lost.due()).await.unwrap();
+        lost.clear();
+        assert!(soon(&lost).is_none());
+        // Right after an IDR the next one waits, and more losses do not postpone it.
+        lost.record(Instant::now());
+        let first = lost.idr_at;
+        assert!(soon(&lost).unwrap() > Duration::from_millis(150));
+        lost.record(Instant::now());
+        assert_eq!(lost.idr_at, first);
+    }
 
     #[test]
     fn only_a_reopen_of_our_own_uses_the_portal_budget() {
