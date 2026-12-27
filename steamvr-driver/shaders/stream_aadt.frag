@@ -24,6 +24,7 @@ layout(push_constant) uniform StreamAadtPush {
     vec2 gaze;         // normalized 0..1 gaze point (0.5, 0.5 when fixed-foveated)
     int large_size;    // 1 if render_width >= 3000 else 0
     int decode_srgb;   // 1 if source view is UNORM holding sRGB values (needs sRGB->linear before SRGB RT)
+    int aadt_mode;     // 0 = ET-AADT + Fixed-AADT Curve 1 (20.x), 1 = Fixed-AADT only (10.6 Curve 1/2)
 } pc;
 
 layout(location = 0) in vec2 in_uv;
@@ -72,6 +73,24 @@ float inv_mesh(float y, float g, int large_size) {
     return 1.0;
 }
 
+// Inverse of the 10.6 headset's `MeshUtils::CalculateExpansionUV` (Curve 1).
+float inv_fixed_aadt(float v) {
+    if (v <= 0.125) return sqrt(max(v * 0.5, 0.0));
+    if (v <= 0.875) return (v - 0.125) * (2.0 / 3.0) + 0.25;
+    return 1.0 - sqrt(max((1.0 - v) * 0.5, 0.0));
+}
+
+// Inverse of 10.6 `MeshUtils::CalculateExpansionUVCurve2`:
+// lo = 0.325, hi = 0.675, y_lo = 2/11, y_hi = 9/11, a = (2/11) / 0.325^2 = 1.7213555675
+float inv_fixed_aadt_curve2(float v) {
+    const float y_lo = 0.1818181872367859;
+    const float y_hi = 0.8181818127632141;
+    const float inv_a = 0.5809375047683716; // 0.325 * 0.325 * 5.5
+    if (v <= y_lo) return sqrt(max(v * inv_a, 0.0));
+    if (v <= y_hi) return (v - y_lo) * 0.55 + 0.325;
+    return 1.0 - sqrt(max((1.0 - v) * inv_a, 0.0));
+}
+
 vec3 srgb_to_linear(vec3 c) {
     vec3 lo = c / 12.92;
     vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
@@ -94,11 +113,19 @@ vec4 premul(vec4 c) {
 }
 
 void main() {
-    vec2 g = clamp(pc.gaze, vec2(0.375), vec2(0.625));
-    vec2 screen_uv = vec2(
-        inv_mesh(in_uv.x, g.x, pc.large_size),
-        inv_mesh(in_uv.y, g.y, pc.large_size)
-    );
+    vec2 screen_uv;
+    if (pc.aadt_mode == 1) {
+        // Fixed-AADT only (10.6): Curve 1 (< 3000) or Curve 2 (>= 3000), no gaze.
+        screen_uv = (pc.large_size != 0)
+            ? vec2(inv_fixed_aadt_curve2(in_uv.x), inv_fixed_aadt_curve2(in_uv.y))
+            : vec2(inv_fixed_aadt(in_uv.x), inv_fixed_aadt(in_uv.y));
+    } else {
+        vec2 g = clamp(pc.gaze, vec2(0.375), vec2(0.625));
+        screen_uv = vec2(
+            inv_mesh(in_uv.x, g.x, pc.large_size),
+            inv_mesh(in_uv.y, g.y, pc.large_size)
+        );
+    }
     vec2 sample_uv = vec2(
         mix(pc.bounds.x, pc.bounds.y, clamp(screen_uv.x, 0.0, 1.0)),
         mix(pc.bounds.z, pc.bounds.w, clamp(screen_uv.y, 0.0, 1.0))

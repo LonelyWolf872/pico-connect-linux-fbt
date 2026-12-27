@@ -143,7 +143,7 @@ struct BridgeTrackingPacket {
     float hmd_battery;
     float left_battery;
     float right_battery;
-    uint32_t battery_pad;
+    uint32_t enc_aadt_mode; // 0 = ET-AADT + Fixed-AADT Curve 1 (20.x), 1 = Fixed-AADT only (10.6 Curve 1/2)
     // Controller linear acceleration (m/s^2), filled into the SteamVR pose like the official driver.
     float left_lin_acc[3];
     float right_lin_acc[3];
@@ -215,9 +215,18 @@ inline uint32_t Align64(uint32_t v) {
     return std::max<uint32_t>(320u, (v + 31u) & ~63u);
 }
 
+inline uint32_t AlignUp64(uint32_t v) {
+    return std::max<uint32_t>(320u, (v + 63u) & ~63u);
+}
+
 inline uint32_t CalcStreamAadtDim(uint32_t render_dim, bool large_size) {
     uint32_t raw = large_size ? (render_dim * 5u) / 12u : (render_dim / 2u);
     return Align64(raw);
+}
+
+inline uint32_t CalcFixedAadtDim(uint32_t render_dim, bool large_size) {
+    uint32_t raw = large_size ? ((render_dim * 11u) / 20u) : ((render_dim * 2u) / 3u);
+    return AlignUp64(raw);
 }
 
 struct StreamAadtPush {
@@ -225,8 +234,9 @@ struct StreamAadtPush {
     float gaze[2];       // normalized 0..1
     int32_t large_size;  // 1 if render_w >= 3000 else 0
     int32_t decode_srgb; // 1 if source is UNORM holding sRGB values
+    int32_t aadt_mode;   // 0 = ET+Fixed, 1 = Fixed only (10.6 Curve 1/2)
 };
-static_assert(sizeof(StreamAadtPush) == 32, "StreamAadtPush must be 32 bytes");
+static_assert(sizeof(StreamAadtPush) == 36, "StreamAadtPush must be 36 bytes");
 
 // KeyStateBitmask from ps_common.pdb
 constexpr uint32_t kBtnAXClick = 1u << 0;
@@ -941,12 +951,14 @@ public:
 
     void SetStreamState(uint32_t enc_codec, uint32_t enc_bitrate_kbps, uint32_t fps,
                         uint32_t force_idr_seq, const float hmd_rot[4],
-                        const float hmd_pos[3], const float hmd_ang_vel[3], int64_t pose_ts_ns) {
+                        const float hmd_pos[3], const float hmd_ang_vel[3], int64_t pose_ts_ns,
+                        uint32_t aadt_mode) {
         if (fps >= 30 && fps <= 144) {
             SetRefreshRate(static_cast<float>(fps));
         }
         std::lock_guard<std::mutex> lk(dp_meta_mu_);
         enc_codec_ = enc_codec;
+        enc_aadt_mode_ = (aadt_mode <= 1u) ? aadt_mode : 0u;
         if (enc_bitrate_kbps >= 2000) enc_bitrate_kbps_ = enc_bitrate_kbps;
         if (fps >= 30 && fps <= 144) enc_fps_ = fps;
         enc_force_idr_seq_ = force_idr_seq;
@@ -1289,6 +1301,7 @@ public:
             uint32_t cur_enc_bitrate_kbps = 75000;
             uint32_t cur_enc_fps = 90;
             uint32_t cur_idr_seq = 0;
+            uint32_t cur_aadt_mode = 0;
             {
                 std::lock_guard<std::mutex> dlk(dp_meta_mu_);
                 cur_dp_mode = dp_mode_;
@@ -1297,6 +1310,7 @@ public:
                 cur_enc_bitrate_kbps = enc_bitrate_kbps_;
                 cur_enc_fps = enc_fps_;
                 cur_idr_seq = enc_force_idr_seq_;
+                cur_aadt_mode = enc_aadt_mode_;
                 cur_meta_l = dp_meta_left_;
                 cur_meta_r = dp_meta_right_;
             }
@@ -1324,6 +1338,7 @@ public:
                 job.enc_bitrate_kbps = cur_enc_bitrate_kbps;
                 job.enc_fps = cur_enc_fps;
                 job.idr_seq = cur_idr_seq;
+                job.aadt_mode = cur_aadt_mode;
                 job.meta_l = cur_meta_l;
                 job.meta_r = cur_meta_r;
                 job.generation = swap_generation_;
@@ -1956,6 +1971,7 @@ private:
         uint32_t enc_bitrate_kbps = 75000;
         uint32_t enc_fps = 90;
         uint32_t idr_seq = 0;
+        uint32_t aadt_mode = 0;  // 0 = ET+Fixed, 1 = Fixed only (10.6)
         pico_dp::DpEyeMetadata meta_l{};
         pico_dp::DpEyeMetadata meta_r{};
         uint64_t generation = 0;
@@ -2608,6 +2624,7 @@ private:
         const uint32_t cur_enc_bitrate_kbps = job.enc_bitrate_kbps;
         const uint32_t cur_enc_fps = job.enc_fps;
         const uint32_t cur_idr_seq = job.idr_seq;
+        const uint32_t aadt_mode = job.aadt_mode;
         const pico_dp::DpEyeMetadata& cur_meta_l = job.meta_l;
         const pico_dp::DpEyeMetadata& cur_meta_r = job.meta_r;
         const ResolvedLayer* active = &layers[0];
@@ -2638,8 +2655,15 @@ private:
         const bool can_aadt = has_graphics_queue_ && EnsureStreamAadtPipelineLocked();
         stream_overlays_ok_.store(can_aadt && aadt_blend_pipe_ != VK_NULL_HANDLE, std::memory_order_relaxed);
 
-        uint32_t eye_w = can_aadt ? CalcStreamAadtDim(render_w, aadt_large) : src_eye_w;
-        uint32_t eye_h = can_aadt ? CalcStreamAadtDim(render_h, aadt_large) : src_eye_h;
+        uint32_t eye_w = src_eye_w;
+        uint32_t eye_h = src_eye_h;
+        if (can_aadt && aadt_mode == 1u) {
+            eye_w = CalcFixedAadtDim(render_w, aadt_large);
+            eye_h = CalcFixedAadtDim(render_h, aadt_large);
+        } else if (can_aadt) {
+            eye_w = CalcStreamAadtDim(render_w, aadt_large);
+            eye_h = CalcStreamAadtDim(render_h, aadt_large);
+        }
         if (!can_aadt && tgt_w >= 320 && tgt_h >= 320 && (eye_w > tgt_w || eye_h > tgt_h)) {
             eye_w = std::min(eye_w, tgt_w) & ~1u;
             eye_h = std::min(eye_h, tgt_h) & ~1u;
@@ -2862,6 +2886,7 @@ private:
                 pc_l.gaze[1] = used_gaze_l[1];
                 pc_l.large_size = aadt_large ? 1 : 0;
                 pc_l.decode_srgb = needs_srgb_decode(layer.tl.format);
+                pc_l.aadt_mode = static_cast<int32_t>(aadt_mode);
                 pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc_l), &pc_l);
                 pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
@@ -2878,6 +2903,7 @@ private:
                 pc_r.gaze[1] = used_gaze_r[1];
                 pc_r.large_size = aadt_large ? 1 : 0;
                 pc_r.decode_srgb = needs_srgb_decode(layer.tr.format);
+                pc_r.aadt_mode = static_cast<int32_t>(aadt_mode);
                 pfn_cmd_push_const_(cmd_buf_, aadt_pipe_layout_, VK_SHADER_STAGE_FRAGMENT_BIT,
                                     0, sizeof(pc_r), &pc_r);
                 pfn_cmd_draw_(cmd_buf_, 3, 1, 0, 0);
@@ -4426,6 +4452,7 @@ private:
     uint32_t enc_bitrate_kbps_ = 75000;
     uint32_t enc_fps_ = 90;
     uint32_t enc_force_idr_seq_ = 0;
+    uint32_t enc_aadt_mode_ = 0;  // guarded by dp_meta_mu_
     std::atomic<uint32_t> dp_relink_seq_{0};
     bool dp_relink_seq_seen_ = false;  // bridge thread only
     std::atomic<bool> dp_relink_pending_{false};
@@ -4837,7 +4864,8 @@ public:
                 pkt.hmd_rot,
                 pkt.hmd_pos,
                 pkt.hmd_ang_vel,
-                pkt.timestamp_ns);
+                pkt.timestamp_ns,
+                pkt.enc_aadt_mode);
         }
         if (ipd_changed) {
             vr::VRProperties()->SetFloatProperty(prop_container_, vr::Prop_UserIpdMeters_Float, new_ipd);

@@ -190,7 +190,8 @@ pub struct BridgeTrackingPacket {
     pub hmd_battery: f32,
     pub left_battery: f32,
     pub right_battery: f32,
-    pub battery_pad: u32,
+    /// Foveated warp of the stream: 0 = 20.x (ET-AADT), 1 = 10.6 (Fixed-AADT only).
+    pub enc_aadt_mode: u32,
     // Controller linear acceleration (m/s^2), filled into the SteamVR pose like the official driver.
     pub left_lin_acc: [f32; 3],
     pub right_lin_acc: [f32; 3],
@@ -427,7 +428,7 @@ pub fn spawn_steamvr_driver_bridge(
                                             hmd_battery: battery_fraction(snap.hmd_battery_percent),
                                             left_battery: battery_fraction(snap.left_controller.battery_percent),
                                             right_battery: battery_fraction(snap.right_controller.battery_percent),
-                                            battery_pad: 0,
+                                            enc_aadt_mode: 0,
                                             left_lin_acc: snap.left_controller_pose.linear_acceleration,
                                             right_lin_acc: snap.right_controller_pose.linear_acceleration,
                                             gaze_valid: u32::from(steamvr_gaze.is_some()),
