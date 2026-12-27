@@ -757,6 +757,7 @@ struct PendingPchActivation {
 
 /// Manages a single connected PICO XR headset over TCP or USB.
 pub struct PeerSession {
+    panel: panel::PanelStats,
     session_id: u64,
     cfg: ServerConfig,
     sender: PeerSender,
@@ -844,6 +845,8 @@ pub struct PeerSession {
     dpvr_switch: Option<DpvrSwitch>,
 }
 
+mod panel;
+
 impl PeerSession {
     pub fn new(cfg: ServerConfig, sender: PeerSender, vr_hub: Arc<VrTrackingHub>) -> Self {
         Self::with_runtime(cfg, sender, vr_hub, None, None, None, None)
@@ -919,6 +922,7 @@ impl PeerSession {
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
             local_switch_channel: None,
+            panel: Default::default(),
             remote_switch_channel: None,
             desktop_event_channel: None,
             remote_event_channel: None,
@@ -1271,6 +1275,8 @@ impl PeerSession {
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
         let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
+        let mut panel_tick = tokio::time::interval(Duration::from_secs(1));
+        panel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dpvr_tick = tokio::time::interval(Duration::from_millis(100));
         dpvr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut shared_monitors = self.vdisp_mgr.subscribe_shared();
@@ -1445,6 +1451,11 @@ impl PeerSession {
                     debug!(peer = %self.sender.peer_addr(), "retrying ConnectPeerServiceReq on USB CSP link");
                     if self.send_connect_peer_service_req().await.is_err() {
                         break;
+                    }
+                }
+                _ = panel_tick.tick() => {
+                    if let Err(e) = self.publish_stream_statistics() {
+                        debug!(err = %e, "stream statistics update failed");
                     }
                 }
                 _ = dpvr_tick.tick(), if self.dpvr_switch.is_some() => {
@@ -3917,6 +3928,11 @@ impl PeerSession {
                     );
                 }
             }
+            event_types::UPDATE_PERFORMANCE_PANEL_STATE => {
+                if let Ok(ev) = crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelStateEvent::decode(em.contents.as_slice()) {
+                    self.cfg.performance_panel = ev.open_flag;
+                }
+            }
             event_types::UPDATE_STREAMING_STATISTICS => {
                 if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(em.contents.as_slice()) {
                     trace!(ts = ev.timestamp_ms, "UpdateStreamingStatisticsEvent");
@@ -4761,6 +4777,7 @@ impl PeerSession {
             }
         };
 
+        self.panel.vr_codec = video_streams.first().and_then(|v| v.video_codec_config.clone());
         let session_param = SessionParam {
             session_id,
             description: b"steamvr".to_vec(),

@@ -2999,6 +2999,7 @@ dependencies = [
  "gstreamer-base",
  "gstreamer-gl",
  "gstreamer-video",
+ "if-addrs",
  "jpeg-decoder",
  "libc",
  "mdns-sd",

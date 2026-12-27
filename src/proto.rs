@@ -49,6 +49,7 @@ pub mod event_types {
     pub const CHANGE_CONFIG: &str = "ChangeConfigEvent";
     pub const DYNAMIC_COMMAND: &str = "DynamicCommandEvent";
     pub const DESKTOP_STREAMING_HMD: &str = "DesktopStreamingHmdEvent";
+    pub const UPDATE_PERFORMANCE_PANEL_STATE: &str = "UpdatePerformancePanelStateEvent";
     pub const UPDATE_STREAMING_STATISTICS: &str = "UpdateStreamingStatisticsEvent";
     pub const UPDATE_DESKTOP_STREAMING_STATISTICS: &str = "UpdateDesktopStreamingStatisticsEvent";
     pub const CLIPBOARD_UPDATE: &str = "ClipboardUpdateEvent";
