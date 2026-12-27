@@ -602,6 +602,13 @@ impl Default for VrTrackingState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct PoseArrival {
+    pose_ts_ns: i64,
+    wall_ms: i64,
+    monotonic: Instant,
+}
+
 /// Shared VR tracking hub receiving 6DoF poses, controller inputs, face tracking & eye tracking.
 pub struct VrTrackingHub {
     state: RwLock<VrTrackingState>,
@@ -616,9 +623,9 @@ pub struct VrTrackingHub {
     pub steamvr_frames_captured: AtomicU64,
     /// Controller pose diagnostics (left, right).
     pose_stats: std::sync::Mutex<[crate::vr::pose_stats::ControllerPoseStats; 2]>,
-    /// Recent `(hmd_pose_ts_ns, pc_arrival_epoch_ms)` pairs used to measure real PC
-    /// render + compositor wait until encoding starts, without relying on clock offset.
-    pose_arrivals: std::sync::Mutex<std::collections::VecDeque<(i64, i64)>>,
+    /// Recent HMD pose arrivals used to measure real PC render + compositor wait until
+    /// encoding starts, without relying on a headset/PC clock offset.
+    pose_arrivals: std::sync::Mutex<std::collections::VecDeque<PoseArrival>>,
     /// The connected headset and the controller family for the official pose offsets.
     headset: RwLock<(
         crate::headset::HeadsetModel,
@@ -884,40 +891,60 @@ impl VrTrackingHub {
         self.state.write().unwrap().clock_offset_us = offset_us;
     }
 
-    fn record_pose_arrival(&self, pose_ts_ns: i64, arrival_ms: i64) {
+    fn record_pose_arrival(&self, pose_ts_ns: i64) {
         if pose_ts_ns <= 0 {
             return;
         }
+        let arrival = PoseArrival {
+            pose_ts_ns,
+            wall_ms: now_ms(),
+            monotonic: Instant::now(),
+        };
         if let Ok(mut q) = self.pose_arrivals.lock() {
-            if q.back().is_some_and(|&(ts, _)| ts == pose_ts_ns) {
+            if q.back().is_some_and(|last| last.pose_ts_ns == pose_ts_ns) {
                 return;
             }
             if q.len() >= 256 {
                 q.pop_front();
             }
-            q.push_back((pose_ts_ns, arrival_ms));
+            q.push_back(arrival);
         }
     }
 
     /// Measure PC render + compositor wait time (ms) from when `pose_ts_ns` arrived on PC
-    /// until `encode_start_ms` when encoding began. Clamped to `1..=500` to satisfy the
-    /// 10.6.6 `>= 1` legacy Dynamic header check while reflecting real frame render time.
+    /// until `encode_start_ms` when encoding began. Uses the greatest arrival timestamp at
+    /// or before the pose (within 25 ms) so out-of-order delivery does not skew the result.
+    /// A PC wall-clock step between arrival and measurement is rejected. Clamped to
+    /// `1..=500` to satisfy the 10.6.6 `>= 1` legacy Dynamic header check while reflecting
+    /// real frame render time; 1 is the protocol floor when no measurement is available.
     fn measure_render_time_ms(&self, pose_ts_ns: i64, encode_start_ms: i64) -> u32 {
         if pose_ts_ns <= 0 || encode_start_ms <= 0 {
             return 1;
         }
-        let arrival_ms = self.pose_arrivals.lock().ok().and_then(|q| {
-            if let Some(&(_, ms)) = q.iter().rev().find(|&&(ts, _)| ts == pose_ts_ns) {
-                return Some(ms);
-            }
+        let Some(arrival) = self.pose_arrivals.lock().ok().and_then(|q| {
             q.iter()
-                .rev()
-                .find(|&&(ts, _)| ts <= pose_ts_ns && pose_ts_ns - ts <= 25_000_000)
-                .map(|&(_, ms)| ms)
-        });
-        arrival_ms
-            .map(|arr| encode_start_ms.saturating_sub(arr).clamp(1, 500) as u32)
-            .unwrap_or(1)
+                .filter(|a| {
+                    a.pose_ts_ns <= pose_ts_ns
+                        && pose_ts_ns.saturating_sub(a.pose_ts_ns) <= 25_000_000
+                })
+                .max_by_key(|a| a.pose_ts_ns)
+                .copied()
+        }) else {
+            return 1;
+        };
+        // The arrival and encode timestamps share the PC wall clock. A step between them
+        // would fabricate a latency, so reject measurements whose wall elapsed time
+        // disagrees with the monotonic clock (abrupt steps are far larger than this).
+        let wall_elapsed_ms = now_ms() - arrival.wall_ms;
+        let mono_elapsed_ms = Instant::now()
+            .saturating_duration_since(arrival.monotonic)
+            .as_millis() as i64;
+        if (wall_elapsed_ms - mono_elapsed_ms).abs() > 50 {
+            return 1;
+        }
+        encode_start_ms
+            .saturating_sub(arrival.wall_ms)
+            .clamp(1, 500) as u32
     }
 
     pub fn on_device_pose(&self, ev: &DevicePoseEvent) {
@@ -958,7 +985,7 @@ impl VrTrackingHub {
                                 0
                             };
                             primary_head = Some(snap.clone());
-                            self.record_pose_arrival(snap.timestamp_ns, now_ms());
+                            self.record_pose_arrival(snap.timestamp_ns);
                             st.hmd = snap;
                             saw_primary_head = true;
                             trace!(pos = ?st.hmd.position, rot = ?st.hmd.orientation, "HMD 6DoF pose");
@@ -2339,27 +2366,67 @@ mod tests {
 #[test]
 fn vr_render_time_measures_pose_arrival_to_encode_start() {
     let hub = VrTrackingHub::new();
-    hub.record_pose_arrival(100_000_000_000, 1_700_000_000_000);
-    hub.record_pose_arrival(100_011_000_000, 1_700_000_000_011);
+    hub.record_pose_arrival(100_000_000_000);
+    hub.record_pose_arrival(100_011_000_000);
+    let (first_wall, second_wall) = {
+        let q = hub.pose_arrivals.lock().unwrap();
+        (q[0].wall_ms, q[1].wall_ms)
+    };
     assert_eq!(
-        hub.measure_render_time_ms(100_000_000_000, 1_700_000_000_018),
+        hub.measure_render_time_ms(100_000_000_000, first_wall + 18),
         18
     );
     assert_eq!(
-        hub.measure_render_time_ms(100_011_000_000, 1_700_000_000_054),
+        hub.measure_render_time_ms(100_011_000_000, second_wall + 43),
         43
     );
     // Slightly shifted timestamp within 25 ms matches the nearest prior pose.
     assert_eq!(
-        hub.measure_render_time_ms(100_015_000_000, 1_700_000_000_030),
+        hub.measure_render_time_ms(100_015_000_000, second_wall + 19),
         19
     );
     // Missing or invalid timestamps stay at the 10.6.6 >= 1 floor.
-    assert_eq!(hub.measure_render_time_ms(0, 1_700_000_000_030), 1);
+    assert_eq!(hub.measure_render_time_ms(0, second_wall + 19), 1);
     assert_eq!(
-        hub.measure_render_time_ms(50_000_000_000, 1_700_000_000_030),
+        hub.measure_render_time_ms(50_000_000_000, second_wall + 19),
         1
     );
+}
+
+#[cfg(test)]
+#[test]
+fn vr_render_time_uses_greatest_prior_pose_out_of_order() {
+    let hub = VrTrackingHub::new();
+    let now = now_ms();
+    let mono = Instant::now();
+    {
+        let mut q = hub.pose_arrivals.lock().unwrap();
+        // Newer pose processed first, older pose second.
+        q.push_back(PoseArrival {
+            pose_ts_ns: 100_011_000_000,
+            wall_ms: now - 10,
+            monotonic: mono,
+        });
+        q.push_back(PoseArrival {
+            pose_ts_ns: 100_000_000_000,
+            wall_ms: now - 1,
+            monotonic: mono,
+        });
+    }
+    // No exact match: the greatest pose timestamp <= 100_015 is 100_011.
+    assert_eq!(hub.measure_render_time_ms(100_015_000_000, now + 10), 20);
+}
+
+#[cfg(test)]
+#[test]
+fn vr_render_time_rejects_wall_clock_step() {
+    for wall_offset_ms in [5_000i64, -5_000] {
+        let hub = VrTrackingHub::new();
+        let now = now_ms();
+        hub.record_pose_arrival(100_000_000_000);
+        hub.pose_arrivals.lock().unwrap()[0].wall_ms = now - wall_offset_ms;
+        assert_eq!(hub.measure_render_time_ms(100_000_000_000, now + 10), 1);
+    }
 }
 
 #[cfg(test)]
