@@ -757,6 +757,7 @@ struct PendingPchActivation {
 
 /// Manages a single connected PICO XR headset over TCP or USB.
 pub struct PeerSession {
+    panel: panel::PanelStats,
     session_id: u64,
     cfg: ServerConfig,
     sender: PeerSender,
@@ -844,6 +845,8 @@ pub struct PeerSession {
     dpvr_switch: Option<DpvrSwitch>,
 }
 
+mod panel;
+
 impl PeerSession {
     pub fn new(cfg: ServerConfig, sender: PeerSender, vr_hub: Arc<VrTrackingHub>) -> Self {
         Self::with_runtime(cfg, sender, vr_hub, None, None, None, None)
@@ -919,6 +922,7 @@ impl PeerSession {
             next_req_id: AtomicU32::new(1),
             next_channel: 1,
             local_switch_channel: None,
+            panel: Default::default(),
             remote_switch_channel: None,
             desktop_event_channel: None,
             remote_event_channel: None,
@@ -978,11 +982,8 @@ impl PeerSession {
         self
     }
 
-    /// The protocol this headset speaks. USB keeps the 20.x protocol unless it is forced.
+    /// USB and Wi-Fi use the same model hints. Only Wi-Fi can supply a PRC1 fallback.
     pub fn protocol(&self) -> PeerProtocol {
-        if self.sender.is_usb() && self.cfg.protocol == ProtocolMode::Auto {
-            return PeerProtocol::Modern;
-        }
         let model = self
             .hmd_device_info
             .as_ref()
@@ -1271,6 +1272,8 @@ impl PeerSession {
         let mut clocksync_tick =
             tokio::time::interval_at(now + Duration::from_secs(3), Duration::from_secs(3));
         let mut joystick_scroll_tick = tokio::time::interval(Duration::from_millis(16));
+        let mut panel_tick = tokio::time::interval(panel::PERIOD);
+        panel_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut dpvr_tick = tokio::time::interval(Duration::from_millis(100));
         dpvr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         let mut shared_monitors = self.vdisp_mgr.subscribe_shared();
@@ -1445,6 +1448,11 @@ impl PeerSession {
                     debug!(peer = %self.sender.peer_addr(), "retrying ConnectPeerServiceReq on USB CSP link");
                     if self.send_connect_peer_service_req().await.is_err() {
                         break;
+                    }
+                }
+                _ = panel_tick.tick() => {
+                    if let Err(e) = self.publish_stream_statistics() {
+                        debug!(err = %e, "stream statistics update failed");
                     }
                 }
                 _ = dpvr_tick.tick(), if self.dpvr_switch.is_some() => {
@@ -3917,6 +3925,15 @@ impl PeerSession {
                     );
                 }
             }
+            event_types::UPDATE_PERFORMANCE_PANEL_STATE => {
+                if let Ok(ev) =
+                    crate::proto::ps_rpc::pico_connect::UpdatePerformancePanelStateEvent::decode(
+                        em.contents.as_slice(),
+                    )
+                {
+                    self.cfg.performance_panel = ev.open_flag;
+                }
+            }
             event_types::UPDATE_STREAMING_STATISTICS => {
                 if let Ok(ev) = UpdateStreamingStatisticsEvent::decode(em.contents.as_slice()) {
                     trace!(ts = ev.timestamp_ms, "UpdateStreamingStatisticsEvent");
@@ -4761,6 +4778,7 @@ impl PeerSession {
             }
         };
 
+        self.panel.vr_codec = video_streams.first().and_then(|v| v.video_codec_config.clone());
         let session_param = SessionParam {
             session_id,
             description: b"steamvr".to_vec(),
@@ -5433,6 +5451,39 @@ mod peer_version_tests {
             ..Default::default()
         });
         s
+    }
+
+    #[test]
+    fn usb_protocol_tracks_handshake_model_and_respects_overrides() {
+        let (ctrl, _) = mpsc::channel(1);
+        let (video, _) = mpsc::channel(1);
+        let tx = PeerSender::new(ctrl, video, "usb".into(), true);
+        let mut s = PeerSession::new(ServerConfig::default(), tx, VrTrackingHub::new())
+            .with_rpc_first_dial(true);
+        // USB never uses the TCP PRC1 fallback, including before identification.
+        assert_eq!(s.protocol(), PeerProtocol::Modern);
+        for (name, expected) in [
+            ("A9210", PeerProtocol::Connect10),
+            ("PICO 4", PeerProtocol::Connect10),
+            ("PICO 4 Pro", PeerProtocol::Connect10),
+            ("swan", PeerProtocol::Modern),
+            ("unknown", PeerProtocol::Modern),
+        ] {
+            s.hmd_device_info = Some(DeviceInfo {
+                device_name: name.into(),
+                ..Default::default()
+            });
+            s.cfg.protocol = ProtocolMode::Auto;
+            assert_eq!(s.protocol(), expected, "{name}");
+            assert_eq!(
+                s.cfg.video_packet_format(s.protocol()) == VideoPacketFormat::Pico4Dynamic,
+                expected == PeerProtocol::Connect10
+            );
+            s.cfg.protocol = ProtocolMode::Modern;
+            assert_eq!(s.protocol(), PeerProtocol::Modern);
+            s.cfg.protocol = ProtocolMode::Connect10;
+            assert_eq!(s.protocol(), PeerProtocol::Connect10);
+        }
     }
 
     fn everything_on() -> ServerConfig {
