@@ -32,6 +32,7 @@ use crate::proto::ps_rpc::{
     HandJointLocations, HandJointLocationsEvent, IpdChangedEvent, SideType, ViewLocationsEvent,
 };
 use crate::transport::tcp::PeerSender;
+use crate::vr::aadt::StreamWarp;
 use crate::vr::face_tracking::{
     EyeTrackingSnapshot, FaceTrackingSnapshot, OscFaceForwarder, OscQueryDiscoveryState,
     VrcftOutputMode, spawn_vrcft_oscquery_service,
@@ -541,6 +542,8 @@ pub struct VrTrackingState {
     pub enc_codec: u32,
     pub enc_bitrate_kbps: u32,
     pub enc_force_idr_seq: u32,
+    #[serde(skip)]
+    pub stream_warp: StreamWarp,
     /// Bumped to make `driver_pico_linux.so` restart the DP output (fresh DP link start).
     pub dp_relink_seq: u32,
     pub hmd_battery_percent: i32,
@@ -590,6 +593,7 @@ impl Default for VrTrackingState {
             enc_codec: 0,
             enc_bitrate_kbps: 75_000,
             enc_force_idr_seq: 0,
+            stream_warp: StreamWarp::default(),
             dp_relink_seq: 0,
             hmd_battery_percent: -1,
             clock_offset_us: 0,
@@ -767,6 +771,11 @@ impl VrTrackingHub {
         }
         drop(st);
         self.bridge_notify.notify_one();
+    }
+
+    /// Select the warp the connected headset undoes. Reaches the driver with the next update.
+    pub fn set_stream_warp(&self, warp: StreamWarp) {
+        self.state.write().unwrap().stream_warp = warp;
     }
 
     /// Request an immediate zero-restart IDR keyframe from `driver_pico_linux.so` NVENC.
@@ -1902,10 +1911,19 @@ pub fn spawn_vr_stereo_streamer(
                         && left_raw_tx.capacity() > 0 && right_raw_tx.capacity() > 0 {
                             let fidx = pair_frame_index;
                             pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
-                            let left_rgba =
-                                render_vr_horizon_frame(w, h, &snap.hmd.orientation, -0.5, frame_no);
-                            let right_rgba =
-                                render_vr_horizon_frame(w, h, &snap.hmd.orientation, 0.5, frame_no);
+                            // Compressed like the SteamVR frames: the headset expands either.
+                            let render = |eye_offset: f32, gaze: [f32; 2]| {
+                                let rw = snap.render_eye_width;
+                                render_vr_horizon_frame(
+                                    &snap.stream_warp.screen_positions(w, rw, gaze[0]),
+                                    &snap.stream_warp.screen_positions(h, rw, gaze[1]),
+                                    &snap.hmd.orientation,
+                                    eye_offset,
+                                    frame_no,
+                                )
+                            };
+                            let left_rgba = render(-0.5, left_gaze);
+                            let right_rgba = render(0.5, right_gaze);
                             let _ = left_raw_tx.try_send((
                                 left_rgba,
                                 FramePoseMeta {
@@ -2103,13 +2121,16 @@ fn spawn_eye_encode_and_send(
 }
 
 /// Fast CPU procedural stereo VR sky/grid renderer reacting to real-time HMD yaw & pitch.
+/// `columns` / `rows` give the screen position (0..1) of each output pixel.
 fn render_vr_horizon_frame(
-    width: usize,
-    height: usize,
+    columns: &[f32],
+    rows: &[f32],
     quat: &[f32; 4],
     eye_offset: f32,
     frame_no: u32,
 ) -> Vec<u8> {
+    let (width, height) = (columns.len(), rows.len());
+    let columns: Vec<i32> = columns.iter().map(|x| (x * width as f32) as i32).collect();
     let [qx, qy, qz, qw] = *quat;
     let sinp = (2.0 * (qw * qx - qy * qz)).clamp(-1.0, 1.0);
     let pitch = sinp.asin();
@@ -2120,24 +2141,25 @@ fn render_vr_horizon_frame(
     let pulse = ((frame_no % 120) as i32 - 60).unsigned_abs() as u8;
 
     let mut rgba = vec![255u8; width * height * 4];
-    for y in 0..height {
-        let row_off = y * width * 4;
-        let is_sky = (y as i32) < horizon_y;
-        let is_horizon = ((y as i32) - horizon_y).abs() <= 2;
-        for x in 0..width {
-            let px = row_off + x * 4;
+    for (row, y) in rows.iter().enumerate() {
+        let y = (y * height as f32) as i32;
+        let row_off = row * width * 4;
+        let is_sky = y < horizon_y;
+        let is_horizon = (y - horizon_y).abs() <= 2;
+        for (col, &x) in columns.iter().enumerate() {
+            let px = row_off + col * 4;
             if is_horizon {
                 rgba[px] = 255;
                 rgba[px + 1] = 210;
                 rgba[px + 2] = 60;
             } else if is_sky {
-                let g = ((y * 120) / height.max(1)) as u8;
+                let g = ((y as usize * 120) / height.max(1)) as u8;
                 rgba[px] = 18;
                 rgba[px + 1] = 40 + g / 2;
                 rgba[px + 2] = 90 + g;
             } else {
-                let gx = ((x as i32 + yaw_px) & 63) < 3;
-                let gy = (((y as i32 - horizon_y) * 2) & 63) < 3;
+                let gx = ((x + yaw_px) & 63) < 3;
+                let gy = (((y - horizon_y) * 2) & 63) < 3;
                 if gx || gy {
                     rgba[px] = 40 + pulse;
                     rgba[px + 1] = 200;

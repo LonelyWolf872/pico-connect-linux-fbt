@@ -52,7 +52,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 9u;
+constexpr uint32_t kBridgeVersion = 10u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
@@ -224,8 +224,9 @@ inline uint32_t CalcStreamAadtDim(uint32_t render_dim, bool large_size) {
     return Align64(raw);
 }
 
-inline uint32_t CalcFixedAadtDim(uint32_t render_dim, bool large_size) {
-    uint32_t raw = large_size ? ((render_dim * 11u) / 20u) : ((render_dim * 2u) / 3u);
+// Unlike the curve, the 10.6 size ratio follows each axis on its own.
+inline uint32_t CalcFixedAadtDim(uint32_t render_dim) {
+    uint32_t raw = render_dim >= kAadtHighResThreshold ? ((render_dim * 11u) / 20u) : ((render_dim * 2u) / 3u);
     return AlignUp64(raw);
 }
 
@@ -2658,8 +2659,8 @@ private:
         uint32_t eye_w = src_eye_w;
         uint32_t eye_h = src_eye_h;
         if (can_aadt && aadt_mode == 1u) {
-            eye_w = CalcFixedAadtDim(render_w, aadt_large);
-            eye_h = CalcFixedAadtDim(render_h, aadt_large);
+            eye_w = CalcFixedAadtDim(render_w);
+            eye_h = CalcFixedAadtDim(render_h);
         } else if (can_aadt) {
             eye_w = CalcStreamAadtDim(render_w, aadt_large);
             eye_h = CalcStreamAadtDim(render_h, aadt_large);
@@ -4027,6 +4028,8 @@ private:
     bool EnsureNvencExportLocked(uint32_t eye_w, uint32_t eye_h, uint32_t fps,
                                  uint32_t codec, uint32_t bitrate_kbps) {
         if (nvenc_disabled_) return false;
+        // NVENC takes H.264 up to 4096 only. Do not disable it for other sizes and codecs.
+        if (codec == 1u && (eye_w > 4096u || eye_h > 4096u)) return false;
         if (nvenc_.IsReady() && nvenc_.Width() == eye_w && nvenc_.Height() == eye_h &&
             nvenc_.Codec() == codec && nvenc_.Fps() == fps &&
             nvenc_.BitrateKbps() == bitrate_kbps && nvenc_export_buf_ != VK_NULL_HANDLE) {

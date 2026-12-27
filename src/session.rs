@@ -34,6 +34,7 @@ use crate::desktop::input::VirtualInputDevice;
 use crate::desktop::pch_portal::PchEdge;
 use crate::desktop::virtual_display::VirtualDisplayManager;
 use crate::headset::{Features, HeadsetModel, PeerProtocol, ProtocolMode};
+use crate::vr::aadt::{StreamWarp, unofficial_settings};
 use crate::media::audio::{
     AUDIO_CHANNELS, AUDIO_SAMPLE_DEPTH, AUDIO_SAMPLE_RATE, AudioRouting, spawn_audio_receiver,
     spawn_audio_sender,
@@ -814,6 +815,8 @@ pub struct PeerSession {
     vr_driver_height: u32,
     vr_driver_fps: u32,
     vr_config_dirty: bool,
+    /// DP-VR as the user set it; `cfg.dpvr_mode` is off while this headset cannot do it.
+    dpvr_wanted: bool,
     /// Stage 1: Channel 0 `ConnectPeerService` discovery/standby link is active.
     peer_connected: bool,
     /// Stage 2: Headset actually connected via `ConnectToExternalDeviceRequest` (or active stream).
@@ -880,6 +883,7 @@ impl PeerSession {
         open_input: impl FnOnce(&[DisplayInfo], bool) -> VirtualInputDevice,
     ) -> Self {
         let (eff_w, eff_h) = cfg.effective_vr_resolution();
+        let dpvr_wanted = cfg.dpvr_mode;
         let vr_w = (eff_w.clamp(320, 8192)) & !1;
         let vr_h = (eff_h.clamp(320, 8192)) & !1;
         let vr_fps = cfg.effective_vr_fps();
@@ -937,6 +941,7 @@ impl PeerSession {
             vr_driver_height: vr_h,
             vr_driver_fps: vr_fps,
             vr_config_dirty: false,
+            dpvr_wanted,
             peer_connected: false,
             app_connected: false,
             closing: false,
@@ -958,6 +963,10 @@ impl PeerSession {
         self.vr_driver_height = eff_h;
         self.vr_driver_fps = eff_fps;
         self.vr_config_dirty = false;
+        if !self.vr_hub.held_by(self.session_id) {
+            // Another headset is connected; its session applies the settings.
+            return;
+        }
         self.vr_hub.set_render_resolution(eff_w, eff_h);
         self.vr_hub.set_dp_mode(dp_mode, self.cfg.dpvr_rotation);
         self.vr_hub.set_refresh_rate(eff_fps as f32);
@@ -1132,6 +1141,23 @@ impl PeerSession {
         self.restrict_features();
     }
 
+    /// Warn about VR settings the headset's official client does not offer.
+    fn log_unofficial_settings(&self) {
+        if !self.app_connected || self.cfg.dpvr_mode {
+            return;
+        }
+        for (msg, _) in unofficial_settings(
+            self.protocol(),
+            (self.cfg.vr_width, self.cfg.vr_height),
+            self.cfg.vr_fps,
+            self.cfg.codec,
+            self.cfg.vr_bitrate_kbps,
+        ) {
+            warn!("{msg}");
+            push_runtime_log(&self.status, format!("⚠ {msg}"));
+        }
+    }
+
     fn hmd_model(&self) -> HeadsetModel {
         self.hmd_device_info
             .as_ref()
@@ -1155,7 +1181,8 @@ impl PeerSession {
         c.desktop_clipboard &= f.clipboard;
         c.pch_enabled &= f.pch;
         c.pch_edge_capture &= f.pch;
-        c.dpvr_mode &= f.dpvr;
+        // Not one-way: the headset may only be recognised later.
+        c.dpvr_mode = self.dpvr_wanted && f.dpvr;
         c.bit_depth_10 &= f.ten_bit;
         c.stream_live_gaze &= f.live_gaze;
         c.enable_eye_tracking &= f.eye_tracking;
@@ -2060,7 +2087,8 @@ impl PeerSession {
                 vr_height,
                 vr_fps,
             } => {
-                self.cfg.dpvr_mode = dpvr_mode;
+                self.dpvr_wanted = dpvr_mode;
+                self.cfg.dpvr_mode = dpvr_mode && self.features().dpvr;
                 self.cfg.dpvr_clarity_mode = dpvr_clarity_mode.clamp(1, 3);
                 self.cfg.dpvr_rotation = dpvr_rotation.min(3);
                 self.cfg.dpvr_color_mode = dpvr_color_mode;
@@ -2072,6 +2100,7 @@ impl PeerSession {
                 self.cfg.vr_width = vr_width.clamp(320, 8192) & !1;
                 self.cfg.vr_height = vr_height.clamp(320, 8192) & !1;
                 self.cfg.vr_fps = vr_fps.clamp(30, 144);
+                self.log_unofficial_settings();
                 if self.active_vr.is_none() {
                     self.apply_cfg_to_vr_driver();
                 } else {
@@ -2762,7 +2791,22 @@ impl PeerSession {
                     self.sync_controller_model();
                 }
                 self.app_connected = true;
+                // The server starts with the saved DP-VR setting; turn it off for a headset
+                // without it, unless another one is still using it.
+                let vr_in_use = self.status.as_ref().is_some_and(|st| {
+                    st.read()
+                        .is_ok_and(|g| g.connected_peer.as_ref().is_some_and(|p| p.vr_streaming))
+                });
                 self.update_connected_status();
+                if self.dpvr_wanted && !self.features().dpvr && self.active_vr.is_none() {
+                    (self.vr_driver_width, self.vr_driver_height) =
+                        self.cfg.effective_vr_resolution();
+                    self.vr_driver_fps = self.cfg.effective_vr_fps();
+                    if !vr_in_use {
+                        self.apply_cfg_to_vr_driver();
+                    }
+                }
+                self.log_unofficial_settings();
                 push_runtime_log(
                     &self.status,
                     format!(
@@ -4144,8 +4188,12 @@ impl PeerSession {
                         ((req_h * downscale).round().clamp(240.0, max_h) as u32) & !1,
                     )
                 };
-            let (width, height) =
-                crate::media::encoder::align_stream_size(self.cfg.codec, width, height);
+            let (width, height) = if self.connect10() {
+                // The official 10.6 client rounds the desktop up to 64 whatever the codec.
+                (width.next_multiple_of(64), height.next_multiple_of(64))
+            } else {
+                crate::media::encoder::align_stream_size(self.cfg.codec, width, height)
+            };
             // `DisplayStreamingParam.frame_rate` may be in millihertz (e.g. 240000, 160006, 60000)
             // Never above the user's desktop frame rate (the headset asks for the refresh rate we
             // reported, which is capped to it already; older clients may still ask for more).
@@ -4593,20 +4641,12 @@ impl PeerSession {
             },
         );
 
-        // Official PICO Connect ET-AADT streaming resolution (`AADTProcessorHelper::CalculateAADTResolution`
-        // + `AlignValue(..., 64)`), matching `driver_pico_linux.cpp` `CalcStreamAadtDim`:
-        //   - render_w < 3000:  enc = align64(render / 2)       (e.g. 2592 -> 1280)
-        //   - render_w >= 3000: enc = align64(render * 5 / 12)  (e.g. 3840 -> 1600, 4320 -> 1792)
-        // HMD `AADTModuleGLES` (`PipeConfig[0] = 4`) checks `render_width >= 3000` for `large_size_et_aadt`
-        // and expands the encoded `effective_width` back to `render_width` with 1:1 foveal sharpness.
+        // The headset expands the encoded `effective_width` back to `render_width` with the
+        // warp of its protocol (see `StreamWarp`).
         let render_w = self.vr_driver_width.clamp(320, 8192) & !1;
         let render_h = self.vr_driver_height.clamp(320, 8192) & !1;
-        let aadt_large = render_w >= 3000;
-        let calc_aadt = |dim: u32| -> u32 {
-            let raw = if aadt_large { (dim * 5) / 12 } else { dim / 2 };
-            ((raw + 31) & !63).max(320)
-        };
-        let (enc_w, enc_h) = (calc_aadt(render_w), calc_aadt(render_h));
+        let warp = StreamWarp::of(self.protocol());
+        let (enc_w, enc_h) = warp.encoded_size(render_w, render_h);
         self.vr_driver_width = render_w;
         self.vr_driver_height = render_h;
         self.vr_hub.set_render_resolution(render_w, render_h);
@@ -4620,6 +4660,7 @@ impl PeerSession {
             self.cfg.encoder_backend,
             EncoderBackend::Auto | EncoderBackend::Nvenc
         );
+        self.vr_hub.set_stream_warp(warp);
         self.vr_hub.set_stream_encoder(
             if use_direct_nvenc { enc_codec_id } else { 4 },
             per_eye_bitrate,
@@ -4630,11 +4671,11 @@ impl PeerSession {
             render_h,
             enc_w,
             enc_h,
-            aadt_large,
+            ?warp,
             codec = ?self.cfg.codec,
             per_eye_bitrate_kbps = per_eye_bitrate,
             direct_nvenc = use_direct_nvenc,
-            "negotiating ET-AADT VR stereo streams"
+            "negotiating foveated VR stereo streams"
         );
 
         // HMD VideoRenderOpenXR strictly validates SteamVR video stream_ids as "left_eye" & "right_eye";
@@ -5395,6 +5436,40 @@ mod peer_version_tests {
             codec: VideoCodecType::KAv1,
             ..ServerConfig::default()
         }
+    }
+
+    #[test]
+    fn dpvr_needs_a_recognised_space_pro_on_20_x() {
+        let on = |name: &str, protocol| {
+            let mut s = wifi_session(name, ServerConfig { protocol, ..everything_on() });
+            s.sync_controller_model();
+            s.cfg.dpvr_mode
+        };
+        assert!(on("swan", ProtocolMode::Auto));
+        assert!(!on("swan", ProtocolMode::Connect10));
+        assert!(!on("PICO 4", ProtocolMode::Modern));
+        assert!(!on("something else", ProtocolMode::Modern));
+
+        // A command that arrives before the headset is known does not turn DP-VR off for good.
+        let mut s = wifi_session("", everything_on());
+        s.restrict_features();
+        assert!(!s.cfg.dpvr_mode);
+        s.hmd_device_info.as_mut().unwrap().device_name = "swan".into();
+        s.sync_controller_model();
+        assert!(s.cfg.dpvr_mode);
+
+        // A standby link leaves the connected headset's DP mode alone.
+        let hub = Arc::clone(&s.vr_hub);
+        hub.claim(s.session_id);
+        s.apply_cfg_to_vr_driver();
+        let dp_mode = hub.snapshot().dp_mode;
+        assert_ne!(dp_mode, 0);
+        let mut standby = wifi_session("PICO 4", everything_on());
+        standby.session_id = s.session_id + 1000;
+        standby.vr_hub = Arc::clone(&hub);
+        standby.sync_controller_model();
+        standby.apply_cfg_to_vr_driver();
+        assert_eq!(hub.snapshot().dp_mode, dp_mode);
     }
 
     #[test]
