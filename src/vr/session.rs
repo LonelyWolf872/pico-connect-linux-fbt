@@ -911,14 +911,15 @@ impl VrTrackingHub {
         }
     }
 
-    /// Measure PC render + compositor wait time (ms) from when `pose_ts_ns` arrived on PC
-    /// until `encode_start_ms` when encoding began. Uses the greatest arrival timestamp at
-    /// or before the pose (within 25 ms) so out-of-order delivery does not skew the result.
-    /// A PC wall-clock step between arrival and measurement is rejected. Clamped to
-    /// `1..=500` to satisfy the 10.6.6 `>= 1` legacy Dynamic header check while reflecting
-    /// real frame render time; 1 is the protocol floor when no measurement is available.
-    fn measure_render_time_ms(&self, pose_ts_ns: i64, encode_start_ms: i64) -> u32 {
-        if pose_ts_ns <= 0 || encode_start_ms <= 0 {
+    /// Measure PC-side wait time (ms) from when `pose_ts_ns` arrived on PC until `until_ms`
+    /// (encode start for direct NVENC, frame capture for the SHM/FFmpeg fallback). Uses the
+    /// greatest arrival timestamp at or before the pose (within 25 ms) so out-of-order
+    /// delivery does not skew the result. A PC wall-clock step between arrival and
+    /// measurement is rejected. Clamped to `1..=500` to satisfy the 10.6.6 `>= 1` legacy
+    /// Dynamic header check while reflecting real frame latency; 1 is the protocol floor
+    /// when no measurement is available.
+    fn measure_render_time_ms(&self, pose_ts_ns: i64, until_ms: i64) -> u32 {
+        if pose_ts_ns <= 0 || until_ms <= 0 {
             return 1;
         }
         let Some(arrival) = self.pose_arrivals.lock().ok().and_then(|q| {
@@ -942,9 +943,7 @@ impl VrTrackingHub {
         if (wall_elapsed_ms - mono_elapsed_ms).abs() > 50 {
             return 1;
         }
-        encode_start_ms
-            .saturating_sub(arrival.wall_ms)
-            .clamp(1, 500) as u32
+        until_ms.saturating_sub(arrival.wall_ms).clamp(1, 500) as u32
     }
 
     pub fn on_device_pose(&self, ev: &DevicePoseEvent) {
@@ -1487,6 +1486,8 @@ struct FramePoseMeta {
     pose: PoseHeader,
     pose_ts: i64,
     capture_ns: i64,
+    /// PC wall-clock epoch ms when the frame was captured/generated, for local latency stats.
+    capture_ms: i64,
     gaze: [f32; 2],
 }
 
@@ -1714,8 +1715,6 @@ pub fn spawn_vr_stereo_streamer(
                                 _ => {
                                     // Only the legacy 10.6 Dynamic header is verified to
                                     // display these two fields as render/encode latency.
-                                    // The fallback encoder has no encode start/finish pair,
-                                    // so retain the protocol's >=1 floor there.
                                     let (stat_encode_start, stat_encode_finish) =
                                         if package_type == VideoPacketFormat::Pico4Dynamic {
                                             let render_cost = hub_c.measure_render_time_ms(
@@ -1946,6 +1945,7 @@ pub fn spawn_vr_stereo_streamer(
                             if left_raw_tx.capacity() > 0 && right_raw_tx.capacity() > 0 {
                                 let fidx = pair_frame_index;
                                 pair_frame_index = pair_frame_index.wrapping_add(1).max(1);
+                                let capture_ms = now_ms();
                                 let _ = left_raw_tx.try_send((
                                     left_rgba,
                                     FramePoseMeta {
@@ -1953,6 +1953,7 @@ pub fn spawn_vr_stereo_streamer(
                                         pose: pose_hdr,
                                         pose_ts,
                                         capture_ns: meta_ts,
+                                        capture_ms,
                                         gaze: lg,
                                     },
                                 ));
@@ -1963,6 +1964,7 @@ pub fn spawn_vr_stereo_streamer(
                                         pose: pose_hdr,
                                         pose_ts,
                                         capture_ns: meta_ts,
+                                        capture_ms,
                                         gaze: rg,
                                     },
                                 ));
@@ -1993,6 +1995,7 @@ pub fn spawn_vr_stereo_streamer(
                                 render_vr_horizon_frame(w, h, &snap.hmd.orientation, -0.5, frame_no);
                             let right_rgba =
                                 render_vr_horizon_frame(w, h, &snap.hmd.orientation, 0.5, frame_no);
+                            let capture_ms = now_ms();
                             let _ = left_raw_tx.try_send((
                                 left_rgba,
                                 FramePoseMeta {
@@ -2000,6 +2003,7 @@ pub fn spawn_vr_stereo_streamer(
                                     pose: pose_hdr,
                                     pose_ts,
                                     capture_ns,
+                                    capture_ms,
                                     gaze: left_gaze,
                                 },
                             ));
@@ -2010,6 +2014,7 @@ pub fn spawn_vr_stereo_streamer(
                                     pose: pose_hdr,
                                     pose_ts,
                                     capture_ns,
+                                    capture_ms,
                                     gaze: right_gaze,
                                 },
                             ));
@@ -2131,6 +2136,7 @@ fn spawn_eye_encode_and_send(
                                 t_ns
                             },
                             capture_ns: t_ns,
+                            capture_ms: t_ms,
                             gaze,
                         }
                     });
@@ -2159,14 +2165,26 @@ fn spawn_eye_encode_and_send(
                         }
                         PackageType::KRaw => au,
                         _ => {
+                            let (stat_encode_start, stat_encode_finish) =
+                                if package_type == VideoPacketFormat::Pico4Dynamic {
+                                    let render_cost = hub
+                                        .measure_render_time_ms(meta.pose_ts, meta.capture_ms);
+                                    let encode_cost = t_ms
+                                        .saturating_sub(meta.capture_ms)
+                                        .clamp(1, 500)
+                                        as u32;
+                                    (render_cost, encode_cost)
+                                } else {
+                                    (0, 0)
+                                };
                             let hdr = PicoDynamicHeader {
                                 frame_index,
                                 pose: meta.pose,
                                 gaze_x: meta.gaze[0],
                                 gaze_y: meta.gaze[1],
                                 timestamp_ns: meta.pose_ts,
-                                stat_encode_start: 0,
-                                stat_encode_finish: 0,
+                                stat_encode_start,
+                                stat_encode_finish,
                                 stat_present_cost: 0,
                             };
                             package_type.serialize_dynamic(&hdr, &au)
