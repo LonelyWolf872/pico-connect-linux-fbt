@@ -14,6 +14,10 @@
 // gaze off the vertex grid, the warp's kinks fall inside a cell, and inverting the analytic
 // warp instead displaces that cell by up to ~40 px and makes it ripple as the gaze moves.
 //
+// PICO Connect 10.6 (`aadt_mode` 1) draws Fixed-AADT alone, with the same mesh code but 48 cells
+// (`MeshUtils` constructor of the 10.6.7 client; 20.x has 32). The knees of Curve 2 lie inside
+// cells there, so the analytic inverse shows a kink of ~8 px at 0.325 and 0.675.
+//
 // Each output pixel is box-filtered over its footprint in the high-res SteamVR eye texture
 // (`dFdx`/`dFdy`, 1 / 2x2 / 4x4 taps) since SteamVR swapchains have no mipmaps.
 
@@ -51,44 +55,44 @@ float fixed_aadt(float s) {
     return (s - 0.25) * 1.5 + 0.125;
 }
 
-// Screen position of vertex i (0..30) of the headset mesh: k/32 for k = 0,2,3..30,32.
-float mesh_node(int i) {
-    int k = (i == 0) ? 0 : ((i == 30) ? 32 : i + 1);
-    return float(k) / 32.0;
+// 10.6 `MeshUtils::CalculateExpansionUVCurve2`, one axis: knees at 0.325 / 0.675 and
+// 2/11 / 9/11, a = (2/11) / 0.325^2.
+float fixed_aadt_curve2(float s) {
+    const float a = 1.7213555675;
+    if (s < 0.325) return a * s * s;
+    if (s > 0.675) return 1.0 - a * (1.0 - s) * (1.0 - s);
+    return (s - 0.325) / 0.55 + 2.0 / 11.0;
+}
+
+// Image UV the headset gives a vertex at screen position s.
+float expand(float s, float g) {
+    if (pc.aadt_mode == 1) {
+        return (pc.large_size != 0) ? fixed_aadt_curve2(s) : fixed_aadt(s);
+    }
+    return et_aadt(fixed_aadt(s), g, pc.large_size);
+}
+
+// Screen position of vertex i of the headset mesh: k/n for k = 0,2,3..n-2,n.
+float mesh_node(int i, int n) {
+    int k = (i == 0) ? 0 : ((i == n - 2) ? n : i + 1);
+    return float(k) / float(n);
 }
 
 // Screen position s whose image UV on the headset is y.
-float inv_mesh(float y, float g, int large_size) {
+float inv_mesh(float y, float g) {
+    int n = (pc.aadt_mode == 1) ? 48 : 32;
     float s0 = 0.0;
-    float v0 = et_aadt(fixed_aadt(0.0), g, large_size);
-    for (int i = 1; i <= 30; ++i) {
-        float s1 = mesh_node(i);
-        float v1 = et_aadt(fixed_aadt(s1), g, large_size);
-        if (y <= v1 || i == 30) {
+    float v0 = 0.0;
+    for (int i = 1; i <= n - 2; ++i) {
+        float s1 = mesh_node(i, n);
+        float v1 = expand(s1, g);
+        if (y <= v1 || i == n - 2) {
             return clamp(s0 + (y - v0) / max(v1 - v0, 1e-6) * (s1 - s0), 0.0, 1.0);
         }
         s0 = s1;
         v0 = v1;
     }
     return 1.0;
-}
-
-// Inverse of the 10.6 headset's `MeshUtils::CalculateExpansionUV` (Curve 1).
-float inv_fixed_aadt(float v) {
-    if (v <= 0.125) return sqrt(max(v * 0.5, 0.0));
-    if (v <= 0.875) return (v - 0.125) * (2.0 / 3.0) + 0.25;
-    return 1.0 - sqrt(max((1.0 - v) * 0.5, 0.0));
-}
-
-// Inverse of 10.6 `MeshUtils::CalculateExpansionUVCurve2`:
-// lo = 0.325, hi = 0.675, y_lo = 2/11, y_hi = 9/11, a = (2/11) / 0.325^2 = 1.7213555675
-float inv_fixed_aadt_curve2(float v) {
-    const float y_lo = 0.1818181872367859;
-    const float y_hi = 0.8181818127632141;
-    const float inv_a = 0.5809375047683716; // 0.325 * 0.325 * 5.5
-    if (v <= y_lo) return sqrt(max(v * inv_a, 0.0));
-    if (v <= y_hi) return (v - y_lo) * 0.55 + 0.325;
-    return 1.0 - sqrt(max((1.0 - v) * inv_a, 0.0));
 }
 
 vec3 srgb_to_linear(vec3 c) {
@@ -113,19 +117,8 @@ vec4 premul(vec4 c) {
 }
 
 void main() {
-    vec2 screen_uv;
-    if (pc.aadt_mode == 1) {
-        // Fixed-AADT only (10.6): Curve 1 (< 3000) or Curve 2 (>= 3000), no gaze.
-        screen_uv = (pc.large_size != 0)
-            ? vec2(inv_fixed_aadt_curve2(in_uv.x), inv_fixed_aadt_curve2(in_uv.y))
-            : vec2(inv_fixed_aadt(in_uv.x), inv_fixed_aadt(in_uv.y));
-    } else {
-        vec2 g = clamp(pc.gaze, vec2(0.375), vec2(0.625));
-        screen_uv = vec2(
-            inv_mesh(in_uv.x, g.x, pc.large_size),
-            inv_mesh(in_uv.y, g.y, pc.large_size)
-        );
-    }
+    vec2 g = clamp(pc.gaze, vec2(0.375), vec2(0.625)); // unused by the 10.6 curves
+    vec2 screen_uv = vec2(inv_mesh(in_uv.x, g.x), inv_mesh(in_uv.y, g.y));
     vec2 sample_uv = vec2(
         mix(pc.bounds.x, pc.bounds.y, clamp(screen_uv.x, 0.0, 1.0)),
         mix(pc.bounds.z, pc.bounds.w, clamp(screen_uv.y, 0.0, 1.0))

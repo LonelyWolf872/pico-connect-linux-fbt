@@ -62,26 +62,38 @@ impl StreamWarp {
     /// Screen position (0..1) at which the headset shows each of `n` encoded pixels of one axis.
     pub fn screen_positions(self, n: usize, render_w: u32, gaze: f32) -> Vec<f32> {
         let large = render_w >= LARGE_RENDER_WIDTH;
-        let centres = (0..n).map(|i| (i as f32 + 0.5) / n as f32);
-        match self {
-            Self::Fixed => centres.map(|v| inv_fixed(v, large)).collect(),
-            Self::EyeTracked => {
-                let gaze = if gaze.is_finite() { gaze } else { 0.5 }.clamp(0.375, 0.625);
-                // The headset draws a mesh with vertices at k/32, k = 0, 2, 3..30, 32.
-                let nodes: Vec<(f32, f32)> = (0..=32)
-                    .filter(|k| !matches!(k, 1 | 31))
-                    .map(|k| k as f32 / 32.0)
-                    .map(|s| (s, et_aadt(fixed_curve1(s), gaze, large)))
-                    .collect();
-                centres
-                    .map(|v| {
-                        let i = nodes[1..nodes.len() - 1].partition_point(|n| n.1 < v);
-                        let ((s0, v0), (s1, v1)) = (nodes[i], nodes[i + 1]);
-                        (s0 + (v - v0) / (v1 - v0).max(1e-6) * (s1 - s0)).clamp(0.0, 1.0)
-                    })
-                    .collect()
-            }
-        }
+        let gaze = if gaze.is_finite() { gaze } else { 0.5 }.clamp(0.375, 0.625);
+        let nodes = self.mesh(large, gaze);
+        (0..n)
+            .map(|i| (i as f32 + 0.5) / n as f32)
+            .map(|v| {
+                let i = nodes[1..nodes.len() - 1].partition_point(|n| n.1 < v);
+                let ((s0, v0), (s1, v1)) = (nodes[i], nodes[i + 1]);
+                (s0 + (v - v0) / (v1 - v0).max(1e-6) * (s1 - s0)).clamp(0.0, 1.0)
+            })
+            .collect()
+    }
+
+    /// Vertices of the mesh the headset draws, one axis: (screen position, image position).
+    /// They are at k/n, k = 0, 2, 3..n-2, n, and the picture is linear in between.
+    /// n is the default of `MeshUtils` in the 20.x and the 10.6.7 service.
+    fn mesh(self, large: bool, gaze: f32) -> Vec<(f32, f32)> {
+        let n = match self {
+            Self::EyeTracked => 32,
+            Self::Fixed => 48,
+        };
+        (0..=n)
+            .filter(|&k| k != 1 && k != n - 1)
+            .map(|k| k as f32 / n as f32)
+            .map(|s| {
+                let v = match self {
+                    Self::EyeTracked => et_aadt(fixed_curve1(s), gaze, large),
+                    Self::Fixed if large => fixed_curve2(s),
+                    Self::Fixed => fixed_curve1(s),
+                };
+                (s, v)
+            })
+            .collect()
     }
 }
 
@@ -148,19 +160,15 @@ fn fixed_curve1(s: f32) -> f32 {
     }
 }
 
-fn inv_fixed(v: f32, large: bool) -> f32 {
-    // (image position where the middle starts, its screen position)
-    let (y_lo, s_lo) = if large {
-        (2.0 / 11.0, 0.325)
+/// Fixed-AADT Curve 2 of the 10.6 headset.
+fn fixed_curve2(s: f32) -> f32 {
+    const A: f32 = (2.0 / 11.0) / (0.325 * 0.325);
+    if s < 0.325 {
+        A * s * s
+    } else if s > 0.675 {
+        1.0 - A * (1.0 - s) * (1.0 - s)
     } else {
-        (0.125, 0.25)
-    };
-    if v <= y_lo {
-        s_lo * (v / y_lo).max(0.0).sqrt()
-    } else if v >= 1.0 - y_lo {
-        1.0 - s_lo * ((1.0 - v) / y_lo).max(0.0).sqrt()
-    } else {
-        s_lo + (v - y_lo) * (1.0 - 2.0 * s_lo) / (1.0 - 2.0 * y_lo)
+        (s - 0.325) / 0.55 + 2.0 / 11.0
     }
 }
 
@@ -204,40 +212,39 @@ mod tests {
         assert_eq!(StreamWarp::Fixed.encoded_size(3000, 2700), (1664, 1856));
     }
 
-    /// The headset's expansion, written independently of the inverse.
-    fn curve2(s: f32) -> f32 {
-        let a = (2.0 / 11.0) / (0.325 * 0.325);
-        if s < 0.325 {
-            a * s * s
-        } else if s > 0.675 {
-            1.0 - a * (1.0 - s) * (1.0 - s)
-        } else {
-            (s - 0.325) / 0.55 + 2.0 / 11.0
-        }
-    }
-
     #[test]
     fn warp_undoes_the_headsets_expansion() {
-        for (warp, render, gaze) in [
-            (StreamWarp::Fixed, 2592, 0.5),
-            (StreamWarp::Fixed, 3480, 0.5),
-            (StreamWarp::EyeTracked, 2592, 0.5),
-            (StreamWarp::EyeTracked, 3840, 0.42),
+        for (warp, render, gaze, cells) in [
+            (StreamWarp::Fixed, 2592, 0.5, 48.0),
+            (StreamWarp::Fixed, 3120, 0.5, 48.0),
+            (StreamWarp::Fixed, 3480, 0.5, 48.0),
+            (StreamWarp::EyeTracked, 2592, 0.5, 32.0),
+            (StreamWarp::EyeTracked, 3840, 0.42, 32.0),
         ] {
+            let large = render >= LARGE_RENDER_WIDTH;
+            let vertex = |s: f32| match (warp, large) {
+                (StreamWarp::Fixed, true) => fixed_curve2(s),
+                (StreamWarp::Fixed, false) => fixed_curve1(s),
+                _ => et_aadt(fixed_curve1(s), gaze, large),
+            };
+            // What the headset's GPU does: interpolate between the two vertices around s.
+            let shown = |s: f32| {
+                let cell = (s * cells).floor().min(cells - 1.0);
+                let (a, b) = match cell {
+                    c if c < 2.0 => (0.0, 2.0),
+                    c if c >= cells - 2.0 => (cells - 2.0, cells),
+                    c => (c, c + 1.0),
+                };
+                let (a, b) = (a / cells, b / cells);
+                vertex(a) + (s - a) / (b - a) * (vertex(b) - vertex(a))
+            };
             let n = warp.encoded_size(render, render).0 as usize;
             let pos = warp.screen_positions(n, render, gaze);
             assert!(pos.windows(2).all(|p| p[0] < p[1]), "{warp:?} {render}");
             for (i, &s) in pos.iter().enumerate() {
-                let large = render >= LARGE_RENDER_WIDTH;
-                let (shown, tolerance) = match (warp, large) {
-                    (StreamWarp::Fixed, true) => (curve2(s), 0.01),
-                    (StreamWarp::Fixed, false) => (fixed_curve1(s), 0.01),
-                    // The mesh is linear between vertices, so the analytic warp is only close.
-                    _ => (et_aadt(fixed_curve1(s), gaze, large), 45.0),
-                };
-                let pixel = shown * n as f32 - 0.5;
+                let pixel = shown(s) * n as f32 - 0.5;
                 assert!(
-                    (pixel - i as f32).abs() < tolerance,
+                    (pixel - i as f32).abs() < 0.02,
                     "{warp:?} {render}: pixel {i} is shown at {pixel}"
                 );
             }
