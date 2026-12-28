@@ -16,7 +16,7 @@
 use std::os::fd::AsRawFd;
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use bytes::{Buf, Bytes, BytesMut};
@@ -280,9 +280,14 @@ impl OutputTransform {
     }
 }
 
+static VAAPI_LOW_POWER_FAILED: AtomicBool = AtomicBool::new(false);
+
 fn vaapi_prefer_low_power() -> bool {
     if let Ok(v) = std::env::var("PICO_VAAPI_LOW_POWER") {
         return v != "0";
+    }
+    if VAAPI_LOW_POWER_FAILED.load(Ordering::Relaxed) {
+        return false;
     }
     std::fs::read_to_string("/sys/class/drm/renderD128/device/vendor")
         .map(|s| s.trim().eq_ignore_ascii_case("0x8086"))
@@ -297,8 +302,15 @@ fn dmabuf_args(
 ) -> Vec<String> {
     // No hwupload/hwdownload: the VAAPI-only filter must accept a hardware frame
     // or fail. Let wf-recorder select the compositor's DRM device on hybrid GPUs.
-    // Place scale_vaapi before wf-recorder's implicit trailing fps=<fps> filter
-    // so downscaling happens before rate pacing without stalling 3-display VDENC.
+    // Use `-B <fps>` (`--buffrate`) instead of `-r <fps>` so wf-recorder does NOT
+    // append FFmpeg's buffering `fps=<fps>` filter (which holds frame N until
+    // frame N+1 arrives, adding 80-135 ms under VFR compositors like Hyprland).
+    // Without `-r`, wf-recorder leaves the output timebase at `1/1000000`, which
+    // causes VA-API VBR/CBR rate control to compute a 1,000,000 fps budget and
+    // collapse quality to ~0.4 Mbps (QP 51). Adding zero-latency `select` before
+    // `scale_vaapi` caps high-refresh panels (e.g. 165 Hz -> ~55 fps), and
+    // trailing `settb=1/<fps>,setpts=N` restores an exact `1/<fps>` timebase and
+    // monotonic PTS for VA-API rate control without introducing any frame queue.
     let (w, h) = if transform.swap {
         (cfg.height, cfg.width)
     } else {
@@ -309,18 +321,19 @@ fn dmabuf_args(
     } else {
         ("h264_vaapi", "h264")
     };
+    let fps = cfg.fps.max(1);
     let rate = cfg.bitrate_kbps.max(500);
-    let gop = (cfg.fps / 2).max(15);
+    let gop = (fps / 2).max(15);
     let filter = format!(
-        "scale_vaapi=w={w}:h={h}:format=nv12:mode=fast{}",
+        "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.85/{fps})',scale_vaapi=w={w}:h={h}:format=nv12:mode=fast{},settb=1/{fps},setpts=N",
         transform.filters
     );
     let mut args: Vec<String> = [
         "-o",
         output,
         "-D",
-        "-r",
-        &cfg.fps.to_string(),
+        "-B",
+        &fps.to_string(),
         "-F",
         &filter,
         "-c",
@@ -739,18 +752,20 @@ pub fn spawn_desktop_video_streamer(
             }
 
             let mut splitter = VideoFrameSplitter::new(cfg.codec);
-            let mut buf = vec![0u8; 64 * 1024];
+            let mut buf = vec![0u8; 256 * 1024];
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
+
+            const AU_IDLE_FLUSH: Duration = Duration::from_millis(2);
+            let mut au_flush_armed = false;
+            let au_flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
+            tokio::pin!(au_flush_sleep);
 
             let startup = tokio::time::sleep(Duration::from_secs(5));
             tokio::pin!(startup);
             loop {
                 tokio::select! {
-                    _ = &mut startup, if dma.is_some() && frames_this_run == 0 => {
-                        warn!(%display_id, "DMA-BUF capture timed out before first access unit");
-                        break;
-                    }
+                    biased;
                     res = stop_rx.changed() => {
                         if res.is_err() || *stop_rx.borrow() {
                             info!(
@@ -760,6 +775,46 @@ pub fn spawn_desktop_video_streamer(
                             );
                             let _ = child.kill().await;
                             break 'encoder_loop;
+                        }
+                    }
+                    _ = &mut startup, if dma.is_some() && frames_this_run == 0 => {
+                        warn!(%display_id, "DMA-BUF capture timed out before first access unit");
+                        break;
+                    }
+                    res = stdout.read(&mut buf) => {
+                        match res {
+                            Ok(0) => {
+                                if let Some(au) = splitter.flush() {
+                                    let pkt = package_desktop_au(package_type, frame_index, au);
+                                    let ch = video_channel.load(Ordering::Relaxed);
+                                    sender.try_send_video(ch, pkt);
+                                    frame_index = frame_index.wrapping_add(1);
+                                    frames_this_run += 1;
+                                }
+                                debug!(display = %display_id, encoder = enc_name, frames = frames_this_run, "ffmpeg desktop stream EOF");
+                                break;
+                            }
+                            Ok(n) => {
+                                for au in splitter.push(&buf[..n]) {
+                                    let pkt = package_desktop_au(package_type, frame_index, au);
+                                    let ch = video_channel.load(Ordering::Relaxed);
+                                    sender.try_send_video(ch, pkt);
+                                    frame_index = frame_index.wrapping_add(1);
+                                    frames_this_run += 1;
+                                }
+                                if splitter.has_flushable_au() {
+                                    au_flush_sleep
+                                        .as_mut()
+                                        .reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
+                                    au_flush_armed = true;
+                                } else {
+                                    au_flush_armed = false;
+                                }
+                            }
+                            Err(e) => {
+                                debug!(display = %display_id, "ffmpeg read error: {e}");
+                                break;
+                            }
                         }
                     }
                     Some(()) = keyframe_rx.recv() => {
@@ -772,25 +827,14 @@ pub fn spawn_desktop_video_streamer(
                             break;
                         }
                     }
-                    res = stdout.read(&mut buf) => {
-                        match res {
-                            Ok(0) => {
-                                debug!(display = %display_id, encoder = enc_name, frames = frames_this_run, "ffmpeg desktop stream EOF");
-                                break;
-                            }
-                            Ok(n) => {
-                                for au in splitter.push(&buf[..n]) {
-                                    let pkt = package_desktop_au(package_type, frame_index, au);
-                                    let ch = video_channel.load(Ordering::Relaxed);
-                                    sender.try_send_video(ch, pkt);
-                                    frame_index = frame_index.wrapping_add(1);
-                                    frames_this_run += 1;
-                                }
-                            }
-                            Err(e) => {
-                                debug!(display = %display_id, "ffmpeg read error: {e}");
-                                break;
-                            }
+                    _ = &mut au_flush_sleep, if au_flush_armed => {
+                        au_flush_armed = false;
+                        if let Some(au) = splitter.flush() {
+                            let pkt = package_desktop_au(package_type, frame_index, au);
+                            let ch = video_channel.load(Ordering::Relaxed);
+                            sender.try_send_video(ch, pkt);
+                            frame_index = frame_index.wrapping_add(1);
+                            frames_this_run += 1;
                         }
                     }
                 }
@@ -804,6 +848,7 @@ pub fn spawn_desktop_video_streamer(
             }
             if frames_this_run == 0 && dma.is_some() && vaapi_low_power {
                 warn!(%display_id, "DMA-BUF low_power=1 produced 0 frames; retrying standard VA-API");
+                VAAPI_LOW_POWER_FAILED.store(true, Ordering::Relaxed);
                 vaapi_low_power = false;
                 continue;
             }
@@ -2430,9 +2475,11 @@ mod direct_screencopy_tests {
         ] {
             let args = dmabuf_args(&cfg, "DP-1", OutputTransform::parse(name).unwrap(), true);
             assert!(args.contains(&format!(
-                "scale_vaapi=w={size}:format=nv12:mode=fast{rotate}"
+                "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.85/60)',scale_vaapi=w={size}:format=nv12:mode=fast{rotate},settb=1/60,setpts=N"
             )));
             assert!(args.contains(&"h264_vaapi".into()));
+            assert!(args.windows(2).any(|p| p == ["-B", "60"]));
+            assert!(!args.iter().any(|s| s == "-r"));
             assert!(args.windows(2).any(|p| p == ["-p", "low_power=1"]));
             assert!(args.windows(2).any(|p| p == ["-p", "g=30"]));
             assert!(
