@@ -230,6 +230,8 @@ enum VideoTx {
 /// so congested video never head-of-line blocks KeepAlive, ClockSync, haptics, or audio.
 #[derive(Clone)]
 pub struct PeerSender {
+    video_stats: Arc<[(std::sync::atomic::AtomicU64, std::sync::atomic::AtomicU64); 256]>,
+    pub(crate) local_addr: Option<SocketAddr>,
     ctrl_tx: mpsc::Sender<TransportPacket>,
     video_tx: VideoTx,
     peer_addr: String,
@@ -246,6 +248,8 @@ impl PeerSender {
     ) -> Self {
         Self {
             ctrl_tx,
+            video_stats: Arc::new(std::array::from_fn(|_| Default::default())),
+            local_addr: None,
             video_tx: VideoTx::Mpsc(video_tx),
             peer_addr,
             is_usb,
@@ -261,6 +265,8 @@ impl PeerSender {
     ) -> Self {
         Self {
             ctrl_tx,
+            video_stats: Arc::new(std::array::from_fn(|_| Default::default())),
+            local_addr: None,
             video_tx: VideoTx::Managed(video_queue),
             peer_addr,
             is_usb: false,
@@ -328,10 +334,25 @@ impl PeerSender {
 
     /// Non-blocking send on the small bounded video queue (drops stale frame under congestion).
     pub fn try_send_video(&self, channel: u8, payload: Bytes) -> bool {
-        match &self.video_tx {
+        let len = payload.len() as u64;
+        let accepted = match &self.video_tx {
             VideoTx::Mpsc(tx) => tx.try_send(TransportPacket { channel, payload }).is_ok(),
             VideoTx::Managed(q) => q.push(TransportPacket { channel, payload }),
+        };
+        if accepted {
+            let (frames, bytes) = &self.video_stats[channel as usize];
+            frames.fetch_add(1, Ordering::Relaxed);
+            bytes.fetch_add(len, Ordering::Relaxed);
         }
+        accepted
+    }
+
+    pub(crate) fn video_counts(&self, channel: u8) -> (u64, u64) {
+        let (frames, bytes) = &self.video_stats[channel as usize];
+        (
+            frames.load(Ordering::Relaxed),
+            bytes.load(Ordering::Relaxed),
+        )
     }
 }
 
@@ -880,6 +901,7 @@ fn spawn_tcp_transport_internal(
     let video_queue = Arc::new(QueuedVideoQueue::new());
     let (in_tx, in_rx) = mpsc::channel::<TransportPacket>(256);
     let (resync_tx, resync_rx) = watch::channel(0u64);
+    let local_addr = stream.local_addr().ok();
     let addr_str = peer_addr.to_string();
 
     let vq_sup = Arc::clone(&video_queue);
@@ -1123,7 +1145,10 @@ fn spawn_tcp_transport_internal(
     });
 
     (
-        PeerSender::new_managed(ctrl_tx, video_queue, addr_str, resync_rx),
+        PeerSender {
+            local_addr,
+            ..PeerSender::new_managed(ctrl_tx, video_queue, addr_str, resync_rx)
+        },
         in_rx,
     )
 }
