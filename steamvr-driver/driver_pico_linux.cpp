@@ -2704,7 +2704,8 @@ private:
         // Eliminates FFmpeg subprocesses, OS pipes, and all 6 CPU pixel copies.
         const bool try_nvenc =
             can_aadt && (cur_enc_codec >= 1 && cur_enc_codec <= 3) &&
-            EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps);
+            EnsureNvencExportLocked(eye_w, eye_h, cur_enc_fps, cur_enc_codec, cur_enc_bitrate_kbps,
+                                    aadt_mode == 1u);
         const uint32_t res_w = try_nvenc ? eye_w : total_w;
         const uint32_t res_h = try_nvenc ? (eye_h * 2u) : eye_h;
 
@@ -4030,13 +4031,14 @@ private:
     }
 
     bool EnsureNvencExportLocked(uint32_t eye_w, uint32_t eye_h, uint32_t fps,
-                                 uint32_t codec, uint32_t bitrate_kbps) {
+                                 uint32_t codec, uint32_t bitrate_kbps, bool limited_range) {
         if (nvenc_disabled_) return false;
         // NVENC takes H.264 up to 4096 only. Do not disable it for other sizes and codecs.
         if (codec == 1u && (eye_w > 4096u || eye_h > 4096u)) return false;
         if (nvenc_.IsReady() && nvenc_.Width() == eye_w && nvenc_.Height() == eye_h &&
             nvenc_.Codec() == codec && nvenc_.Fps() == fps &&
-            nvenc_.BitrateKbps() == bitrate_kbps && nvenc_export_buf_ != VK_NULL_HANDLE) {
+            nvenc_.BitrateKbps() == bitrate_kbps && nvenc_.LimitedRange() == limited_range &&
+            nvenc_export_buf_ != VK_NULL_HANDLE) {
             return true;
         }
         DestroyNvencExportLocked();
@@ -4104,7 +4106,7 @@ private:
 
         std::string err;
         if (!nvenc_.Init(vk_uuid_, has_uuid_, fd, req.size, buf_bytes,
-                         eye_w, eye_h, fps, codec, bitrate_kbps, &err)) {
+                         eye_w, eye_h, fps, codec, bitrate_kbps, limited_range, &err)) {
             if (fd >= 0) ::close(fd);
             if (auto* log = vr::VRDriverLog()) {
                 char msg[256];
