@@ -475,15 +475,24 @@ impl Gui {
         let mgr = h.vdisp_mgr.clone();
         let status = Arc::clone(&self.core.status);
         let cmd_tx = h.tracking_cmd_tx.clone();
+        let fps = self.cfg.desktop_fps.clamp(15, 240);
         self.core.rt.spawn(async move {
             let portal_guard = PortalDialogGuard::new(Some(Arc::clone(&status)));
             let _ = cmd_tx.send(TrackingControlCmd::ReleasePchCapture { cursor_pos: None });
-            let res = mgr.create_virtual_display(1920, 1080, 60).await;
+            let res = mgr.create_virtual_display(1920, 1080, fps).await;
             drop(portal_guard);
-            if let Ok(mut g) = status.write() {
-                match res {
-                    Ok((info, node)) => {
-                        g.displays.push(info.clone());
+            match res {
+                Ok((info, node)) => {
+                    let mut displays = tokio::task::spawn_blocking(detect_displays)
+                        .await
+                        .unwrap_or_default();
+                    mgr.merge_virtual_displays(&mut displays).await;
+                    if let Ok(mut g) = status.write() {
+                        if displays.is_empty() {
+                            g.displays.push(info.clone());
+                        } else {
+                            g.displays = displays;
+                        }
                         g.displays_revision = g.displays_revision.wrapping_add(1);
                         g.push_log(format!(
                             "Created virtual display {} (PipeWire node={node:?})",
@@ -492,7 +501,11 @@ impl Gui {
                         let _ = cmd_tx
                             .send(TrackingControlCmd::UpdateDisplayLayout(g.displays.clone()));
                     }
-                    Err(e) => g.push_log(format!("Failed to create virtual display: {e}")),
+                }
+                Err(e) => {
+                    if let Ok(mut g) = status.write() {
+                        g.push_log(format!("Failed to create virtual display: {e}"));
+                    }
                 }
             }
         });
@@ -509,8 +522,16 @@ impl Gui {
         let cmd_tx = h.tracking_cmd_tx.clone();
         self.core.rt.spawn(async move {
             mgr.close_virtual_display(&id).await;
+            let mut displays = tokio::task::spawn_blocking(detect_displays)
+                .await
+                .unwrap_or_default();
+            mgr.merge_virtual_displays(&mut displays).await;
             if let Ok(mut g) = status.write() {
-                g.displays.retain(|d| d.display_id != id);
+                if displays.is_empty() {
+                    g.displays.retain(|d| d.display_id != id);
+                } else {
+                    g.displays = displays;
+                }
                 g.displays_revision = g.displays_revision.wrapping_add(1);
                 g.push_log(format!("Closed virtual display {id}"));
                 let _ = cmd_tx.send(TrackingControlCmd::UpdateDisplayLayout(g.displays.clone()));

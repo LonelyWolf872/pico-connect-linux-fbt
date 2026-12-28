@@ -405,6 +405,10 @@ pub async fn apply_os_display_layout_async(displays: Vec<DisplayInfo>) -> Result
     if super::wayfire::is_wayfire() {
         return super::wayfire::apply_layout(&displays).await;
     }
+    if super::hyprland::active() {
+        return tokio::task::spawn_blocking(move || super::hyprland::apply_layout(&displays))
+            .await?;
+    }
     tokio::task::spawn_blocking(move || apply_os_display_layout(&displays)).await?
 }
 
