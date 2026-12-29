@@ -674,6 +674,32 @@ fn write_mic_pcm(fd: RawFd, pcm: &[u8]) -> std::io::Result<usize> {
     Ok(dropped)
 }
 
+fn pw_cat_record_args(headset_sink: bool) -> Vec<String> {
+    let mut args = vec![
+        "--record".to_string(),
+        "--raw".to_string(),
+        "--format=s16".to_string(),
+        "--rate=48000".to_string(),
+        "--channels=2".to_string(),
+        "--latency=10ms".to_string(),
+        // Record a sink's monitor: the "PICO Headset" sink apps play into, or (keep_pc_output)
+        // whatever the PC plays on its default sink, whose speakers keep playing.
+        "-P".to_string(),
+        "stream.capture.sink=true".to_string(),
+    ];
+    if headset_sink {
+        // Keep WirePlumber from redirecting the capture stream onto an upstream smart filter
+        // (such as Superwhisper Muffle): apps that target `pico_headset_speaker` directly with
+        // `node.dont-reconnect=true` (e.g. Folio) bypass smart filters and only appear on the
+        // headset sink's own monitor.
+        args.push("-P".to_string());
+        args.push("node.dont-reconnect=true".to_string());
+        args.push(format!("--target={HEADSET_SPEAKER_NODE}"));
+    }
+    args.push("-".to_string());
+    args
+}
+
 /// Spawn desktop audio capture (PC -> HMD speaker) on `channel`.
 pub fn spawn_audio_sender(
     sender: PeerSender,
@@ -691,24 +717,9 @@ pub fn spawn_audio_sender(
             return;
         }
         let mut cmd = Command::new("pw-cat");
-        cmd.args([
-            "--record",
-            "--raw",
-            "--format=s16",
-            "--rate=48000",
-            "--channels=2",
-            "--latency=10ms",
-            "-P",
-        ]);
-        // Record a sink's monitor: the "PICO Headset" sink apps play into, or (keep_pc_output)
-        // whatever the PC plays on its default sink, whose speakers keep playing.
-        cmd.arg("stream.capture.sink=true");
-        if headset_sink {
-            cmd.arg(format!("--target={HEADSET_SPEAKER_NODE}"));
-        }
+        cmd.args(pw_cat_record_args(headset_sink));
         die_with_parent(&mut cmd);
         let child = cmd
-            .arg("-")
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .kill_on_drop(true)
@@ -1124,5 +1135,24 @@ mod tests {
         assert!(
             !acquire_default(DefaultKind::Source, HEADSET_MIC_NODE, fresh_epoch, &stop_rx2).await
         );
+    }
+
+    #[test]
+    fn pw_cat_record_args_pins_headset_sink_monitor_directly() {
+        let headset = pw_cat_record_args(true);
+        assert!(headset.iter().any(|a| a == "stream.capture.sink=true"));
+        assert!(headset.iter().any(|a| a == "node.dont-reconnect=true"));
+        assert!(
+            headset
+                .iter()
+                .any(|a| a == &format!("--target={HEADSET_SPEAKER_NODE}"))
+        );
+        assert_eq!(headset.last().map(String::as_str), Some("-"));
+
+        let shared = pw_cat_record_args(false);
+        assert!(shared.iter().any(|a| a == "stream.capture.sink=true"));
+        assert!(!shared.iter().any(|a| a == "node.dont-reconnect=true"));
+        assert!(!shared.iter().any(|a| a.starts_with("--target=")));
+        assert_eq!(shared.last().map(String::as_str), Some("-"));
     }
 }
