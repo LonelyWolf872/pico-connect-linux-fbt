@@ -33,6 +33,7 @@ fn page_icon(p: Page) -> &'static rune::Icon {
 
 fn sidebar(s: &Gui, k: &Kit) -> El {
     let (status, tone) = pages::overview::status_line(s);
+    let status = pages::overview::headset_name(s).unwrap_or(status);
     let brand = row()
         .gap(10.0)
         .center_y()
@@ -61,7 +62,13 @@ fn sidebar(s: &Gui, k: &Kit) -> El {
                         .gap(6.0)
                         .center_y()
                         .child(dot(tone_color(k, tone), 6.0))
-                        .child(text(status).font(k.ty.small).color(k.c.text_muted)),
+                        .child(
+                            text(status)
+                                .font(k.ty.small)
+                                .color(k.c.text_muted)
+                                .max_w(130.0)
+                                .truncate(),
+                        ),
                 ),
         );
 

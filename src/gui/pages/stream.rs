@@ -6,13 +6,14 @@ use pico_connect_linux::media::encoder::{CaptureSource, EncoderBackend};
 use pico_connect_linux::proto::ps_rpc::package_config::PackageType;
 use pico_connect_linux::proto::ps_rpc::video_codec_config::VideoCodecType;
 use pico_connect_linux::session::{DESKTOP_UNLOCKED_MAX_KBPS, DESKTOP_WIFI_MAX_KBPS};
+use pico_connect_linux::vr::aadt::{StreamWarp, unofficial_settings};
 use pico_connect_linux::vr::session::VrFrameSource;
 
 use crate::actions::VrChange;
 use crate::state::Gui;
 use crate::ui::{
-    Tone, group, item, item_block, page, pill, seg, select, slider, slider_with, switch, switch_with,
-    tag,
+    Tone, group, item, item_block, muted, page, pill, seg, select, slider, slider_with, switch, switch_with,
+    tag, warning,
 };
 
 /// Per-eye render presets: (preset id, name, width, height).
@@ -122,6 +123,17 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
     let encoding = group(k, s.t("编码", "Encoding"), Some(restart.clone()), enc_rows);
 
     // ---- VR ---------------------------------------------------------------------------
+    let protocol = s.protocol();
+    let size = (c.vr_width, c.vr_height);
+    let stream_size = StreamWarp::of(protocol).encoded_size(size.0, size.1);
+    // DP-VR sends no video stream.
+    let streams_video = !(c.dpvr_mode && f.dpvr);
+    let warnings: Vec<String> =
+        unofficial_settings(protocol, size, c.vr_fps, c.codec, c.vr_bitrate_kbps)
+            .iter()
+            .filter(|_| streams_video)
+            .map(|(en, zh)| s.t(zh, en).to_owned())
+            .collect();
     let presets = {
         let tile = |i: usize| {
             let (id, name, w, h) = VR_PRESETS[i];
@@ -207,6 +219,16 @@ pub fn view(s: &Gui, k: &Kit, layer: &mut Vec<El>) -> El {
                     .children((0..9).map(tile)),
             )
             .child(row().pt(4.0).child(custom))
+            .children(streams_video.then(|| muted(
+                k,
+                format!(
+                    "{} {}×{}",
+                    s.t("实际视频流（单眼）", "Video stream per eye:"),
+                    stream_size.0,
+                    stream_size.1
+                ),
+            )))
+            .children(warnings.into_iter().map(|w| warning(k, w)))
     };
     let max_mbps = c.max_vr_bitrate_kbps() / 1000;
     let mbps = (c.vr_bitrate_kbps / 1000).clamp(20, max_mbps);

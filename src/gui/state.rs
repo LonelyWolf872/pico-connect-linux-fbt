@@ -1,6 +1,6 @@
 //! GUI state: configuration being edited, live runtime snapshots and transient UI state.
 
-use pico_connect_linux::headset::Features;
+use pico_connect_linux::headset::{Features, HeadsetModel, PeerProtocol};
 use std::sync::mpsc;
 use std::sync::{Arc, RwLock};
 
@@ -175,6 +175,14 @@ impl Gui {
             .connected_peer
             .as_ref()
             .map_or(Features::ALL, |p| Features::of(p.hmd_model, p.protocol))
+    }
+
+    /// The connected headset's protocol, else the one the user forced.
+    pub fn protocol(&self) -> PeerProtocol {
+        self.st.connected_peer.as_ref().map_or_else(
+            || self.cfg.protocol.resolve(HeadsetModel::Unknown, false),
+            |p| p.protocol,
+        )
     }
 
     pub fn new(demo: bool) -> Self {

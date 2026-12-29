@@ -26,7 +26,7 @@ use crate::vr::session::{HAND_JOINT_COUNT, HandSnapshot, VrTrackingHub};
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
 /// Driver -> GUI DP output status record (`BridgeDpStatusPacket`, same 20 bytes as haptics).
 pub const DP_STATUS_MAGIC: u32 = 0x5044_5354; // "PDST"
-pub const BRIDGE_VERSION: u32 = 9;
+pub const BRIDGE_VERSION: u32 = 10;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)
 pub const SHM_MAX_W: usize = 16384;
@@ -39,8 +39,12 @@ pub const SHM_TOTAL_SIZE: usize = SHM_HEADER_SIZE + SHM_SLOT_CAPACITY;
 
 /// Shared data directory accessible from both NixOS host and SteamVR's bubblewrap container.
 pub fn pico_data_dir() -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
-    let dir = PathBuf::from(home).join(".local/share/pico-connect-linux");
+    // Unit tests must not replace the user's driver settings.
+    #[cfg(test)]
+    let dir = std::env::temp_dir().join(format!("pico-connect-linux-test-{}", std::process::id()));
+    #[cfg(not(test))]
+    let dir = PathBuf::from(std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string()))
+        .join(".local/share/pico-connect-linux");
     let _ = std::fs::create_dir_all(&dir);
     dir
 }
@@ -190,7 +194,8 @@ pub struct BridgeTrackingPacket {
     pub hmd_battery: f32,
     pub left_battery: f32,
     pub right_battery: f32,
-    pub battery_pad: u32,
+    /// Foveated warp of the stream: 0 = 20.x (ET-AADT), 1 = 10.6 (Fixed-AADT only).
+    pub enc_aadt_mode: u32,
     // Controller linear acceleration (m/s^2), filled into the SteamVR pose like the official driver.
     pub left_lin_acc: [f32; 3],
     pub right_lin_acc: [f32; 3],
@@ -427,7 +432,7 @@ pub fn spawn_steamvr_driver_bridge(
                                             hmd_battery: battery_fraction(snap.hmd_battery_percent),
                                             left_battery: battery_fraction(snap.left_controller.battery_percent),
                                             right_battery: battery_fraction(snap.right_controller.battery_percent),
-                                            battery_pad: 0,
+                                            enc_aadt_mode: snap.stream_warp.wire(),
                                             left_lin_acc: snap.left_controller_pose.linear_acceleration,
                                             right_lin_acc: snap.right_controller_pose.linear_acceleration,
                                             gaze_valid: u32::from(steamvr_gaze.is_some()),

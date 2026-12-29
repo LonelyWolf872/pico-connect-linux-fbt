@@ -82,6 +82,7 @@ public:
     uint32_t Codec() const { return codec_; }
     uint32_t BitrateKbps() const { return bitrate_kbps_; }
     uint32_t Fps() const { return fps_; }
+    bool LimitedRange() const { return limited_range_; }
 
     // Initialize CUDA context (matching Vulkan GPU UUID if provided) + two NVENC sessions
     // (left & right eye) mapped directly onto an exported Vulkan OPAQUE_FD VRAM buffer.
@@ -89,9 +90,12 @@ public:
     bool Init(const uint8_t vk_uuid[16], bool has_uuid,
               int& ext_mem_fd, uint64_t ext_mem_size, uint64_t buf_size,
               uint32_t eye_w, uint32_t eye_h, uint32_t fps,
-              uint32_t codec, uint32_t per_eye_bitrate_kbps,
+              uint32_t codec, uint32_t per_eye_bitrate_kbps, bool limited_range,
               std::string* err_out = nullptr) {
         Shutdown();
+        // NVENC converts RGB to the range signalled here. PICO Connect 10.6 headsets decode
+        // everything as limited range; 20.x reads the flag.
+        limited_range_ = limited_range;
 
         auto fail = [&](const char* msg) -> bool {
             if (err_out) *err_out = msg;
@@ -405,7 +409,7 @@ private:
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
             enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoSignalTypePresentFlag = 1;
-            enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoFullRangeFlag = 1;
+            enc_cfg.encodeCodecConfig.h264Config.h264VUIParameters.videoFullRangeFlag = limited_range_ ? 0 : 1;
         } else if (codec == kCodecH265) {
             enc_cfg.profileGUID = NV_ENC_HEVC_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.hevcConfig.idrPeriod = enc_cfg.gopLength;
@@ -417,7 +421,7 @@ private:
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.transferCharacteristics = NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709;
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.colourMatrix = NV_ENC_VUI_MATRIX_COEFFS_BT709;
             enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.videoSignalTypePresentFlag = 1;
-            enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.videoFullRangeFlag = 1;
+            enc_cfg.encodeCodecConfig.hevcConfig.hevcVUIParameters.videoFullRangeFlag = limited_range_ ? 0 : 1;
         } else if (codec == kCodecAv1) {
             enc_cfg.profileGUID = NV_ENC_AV1_PROFILE_MAIN_GUID;
             enc_cfg.encodeCodecConfig.av1Config.idrPeriod = enc_cfg.gopLength;
@@ -534,6 +538,7 @@ private:
     uint32_t fps_ = 0;
     uint32_t codec_ = 0;
     uint32_t bitrate_kbps_ = 0;
+    bool limited_range_ = false;
 };
 
 } // namespace pico_nvenc
