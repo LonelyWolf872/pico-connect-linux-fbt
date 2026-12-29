@@ -19,7 +19,7 @@
 use std::os::fd::{AsRawFd, RawFd};
 use std::process::Stdio;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 
 use bytes::Bytes;
 use tokio::io::AsyncReadExt;
@@ -78,6 +78,26 @@ impl DefaultKind {
             DefaultKind::Source => "source",
         }
     }
+    fn media_class(self) -> &'static str {
+        match self {
+            DefaultKind::Sink => "Audio/Sink",
+            DefaultKind::Source => "Audio/Source",
+        }
+    }
+}
+
+/// Incremented whenever the server runtime stops so in-flight audio tasks cannot re-acquire
+/// headset defaults after `restore_audio_routing()` has run.
+static AUDIO_ROUTING_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+fn current_routing_epoch() -> u64 {
+    AUDIO_ROUTING_EPOCH.load(Ordering::SeqCst)
+}
+
+/// Prevent any already-spawned audio stream tasks from switching the system default audio device
+/// to the headset while the runtime is shutting down.
+pub fn cancel_audio_routing() {
+    AUDIO_ROUTING_EPOCH.fetch_add(1, Ordering::SeqCst);
 }
 
 #[derive(Default)]
@@ -177,16 +197,97 @@ async fn set_configured_default(kind: DefaultKind, name: Option<&str>) {
     }
 }
 
+fn should_restore_default(
+    configured: Option<&str>,
+    effective: Option<&str>,
+    headset_node: &str,
+) -> bool {
+    configured == Some(headset_node)
+        || (configured.is_none() && effective == Some(headset_node))
+}
+
+fn json_u64(v: &serde_json::Value) -> u64 {
+    v.as_u64()
+        .or_else(|| v.as_str().and_then(|s| s.parse().ok()))
+        .unwrap_or(0)
+}
+
+/// Pick the best non-headset audio sink/source from `pw-dump` output when no previous default
+/// was saved (e.g. fresh session where PipeWire had no configured default or a stale module
+/// hijacked the effective default). Prefers real hardware (`device.class == "sound"`) and higher
+/// `priority.session`.
+fn select_fallback_default_from_pw_dump(
+    objs: &[serde_json::Value],
+    media_class: &str,
+    exclude: &str,
+) -> Option<String> {
+    objs.iter()
+        .filter(|o| o["type"].as_str() == Some("PipeWire:Interface:Node"))
+        .filter_map(|o| {
+            let props = o.get("info")?.get("props")?;
+            if props["media.class"].as_str() != Some(media_class) {
+                return None;
+            }
+            if props["node.disabled"].as_bool() == Some(true) {
+                return None;
+            }
+            let name = props["node.name"].as_str()?;
+            if name == exclude || name == HEADSET_SPEAKER_NODE || name == HEADSET_MIC_NODE {
+                return None;
+            }
+            let is_sound = props["device.class"].as_str() == Some("sound");
+            let prio_session = json_u64(&props["priority.session"]);
+            let prio_driver = json_u64(&props["priority.driver"]);
+            Some(((is_sound, prio_session, prio_driver), name.to_string()))
+        })
+        .max_by_key(|(rank, _)| *rank)
+        .map(|(_, name)| name)
+}
+
+async fn pick_fallback_default(kind: DefaultKind, exclude: &str) -> Option<String> {
+    let out = Command::new("pw-dump").output().await.ok()?;
+    let objs = serde_json::from_slice::<Vec<serde_json::Value>>(&out.stdout).ok()?;
+    select_fallback_default_from_pw_dump(&objs, kind.media_class(), exclude)
+}
+
+async fn restore_default_if_headset(
+    kind: DefaultKind,
+    node: &str,
+    saved: Option<&str>,
+    reason: &str,
+) {
+    let configured = get_configured_default(kind).await;
+    let effective = get_default_entry(kind.effective_key()).await;
+    if !should_restore_default(configured.as_deref(), effective.as_deref(), node) {
+        return;
+    }
+    let target = match saved.filter(|s| *s != node) {
+        Some(s) => Some(s.to_string()),
+        None => pick_fallback_default(kind, node).await,
+    };
+    set_configured_default(kind, target.as_deref()).await;
+    info!(key = kind.key(), restored = ?target, "{reason}");
+}
+
 /// Make `node` the default output/input while at least one stream holds it.
-async fn acquire_default(kind: DefaultKind, node: &str) {
+/// Returns `true` if this call acquired a reference (and must pair with `release_default`).
+async fn acquire_default(
+    kind: DefaultKind,
+    node: &str,
+    epoch: u64,
+    stop_rx: &watch::Receiver<bool>,
+) -> bool {
     let mut r = routes().lock().await;
+    if *stop_rx.borrow() || current_routing_epoch() != epoch {
+        return false;
+    }
     let route = match kind {
         DefaultKind::Sink => &mut r.sink,
         DefaultKind::Source => &mut r.source,
     };
     route.refs += 1;
     if route.refs > 1 {
-        return;
+        return true;
     }
     // Without a configured default, remember the one in use so that restoring never has to
     // delete the key (see set_configured_default).
@@ -208,6 +309,7 @@ async fn acquire_default(kind: DefaultKind, node: &str) {
     save_routing_state(&state);
     set_configured_default(kind, Some(node)).await;
     info!(key = kind.key(), node, previous = ?route.saved, "switched default audio device to headset");
+    true
 }
 
 /// Undo `acquire_default` when the last holder stops (only if the user didn't change it meanwhile).
@@ -224,11 +326,8 @@ async fn release_default(kind: DefaultKind, node: &str) {
     if route.refs > 0 {
         return;
     }
-    if get_configured_default(kind).await.as_deref() == Some(node) {
-        set_configured_default(kind, route.saved.as_deref()).await;
-        info!(key = kind.key(), restored = ?route.saved, "restored default audio device");
-    }
-    route.saved = None;
+    let saved = route.saved.take();
+    restore_default_if_headset(kind, node, saved.as_deref(), "restored default audio device").await;
     let mut state = load_routing_state();
     state.remove(kind.state_key());
     save_routing_state(&state);
@@ -245,9 +344,43 @@ fn vrserver_running() -> bool {
         .unwrap_or(false)
 }
 
+/// Synchronously restore default output/input devices if they are still pointing at the PICO
+/// headset devices. Called during server shutdown so exiting the process never leaves PipeWire
+/// routed to the headset while detached stream tasks are still winding down.
+pub async fn restore_audio_routing() {
+    let mut r = routes().lock().await;
+    let state = load_routing_state();
+    for (kind, node) in [
+        (DefaultKind::Sink, HEADSET_SPEAKER_NODE),
+        (DefaultKind::Source, HEADSET_MIC_NODE),
+    ] {
+        let route = match kind {
+            DefaultKind::Sink => &mut r.sink,
+            DefaultKind::Source => &mut r.source,
+        };
+        route.refs = 0;
+        let saved = route.saved.take().or_else(|| {
+            state
+                .get(kind.state_key())
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+        });
+        restore_default_if_headset(
+            kind,
+            node,
+            saved.as_deref(),
+            "restored default audio device on shutdown",
+        )
+        .await;
+    }
+    save_routing_state(&serde_json::Map::new());
+    let _ = std::fs::remove_file(audio_nodes_path());
+}
+
 /// Restore defaults left switched to the headset devices by a server that exited while
 /// streaming. Call once at startup.
 pub async fn recover_audio_routing() {
+    let _r = routes().lock().await;
     let state = load_routing_state();
     if state.is_empty() {
         return;
@@ -259,10 +392,13 @@ pub async fn recover_audio_routing() {
         let Some(saved) = state.get(kind.state_key()) else {
             continue;
         };
-        if get_configured_default(kind).await.as_deref() == Some(node) {
-            set_configured_default(kind, saved.as_str()).await;
-            info!(key = kind.key(), restored = ?saved.as_str(), "recovered default audio device from a previous session");
-        }
+        restore_default_if_headset(
+            kind,
+            node,
+            saved.as_str(),
+            "recovered default audio device from a previous session",
+        )
+        .await;
     }
     save_routing_state(&serde_json::Map::new());
 }
@@ -362,7 +498,7 @@ async fn ensure_headset_speaker() -> bool {
         &name,
         "rate=48000",
         "channels=2",
-        "sink_properties=device.description=\"PICO Headset\"",
+        "sink_properties='device.description=\"PICO Headset\" priority.session=100'",
     ])
     .await
     .is_some();
@@ -403,7 +539,7 @@ async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
         "format=s16le",
         "rate=48000",
         "channels=2",
-        "source_properties=device.description=\"PICO Headset Microphone\"",
+        "source_properties='device.description=\"PICO Headset Microphone\" priority.session=100'",
     ])
     .await?;
     info!(node = HEADSET_MIC_NODE, fifo = %fifo.display(), "created PICO headset microphone device");
@@ -413,17 +549,8 @@ async fn ensure_headset_mic() -> Option<std::path::PathBuf> {
 /// Remove the headset devices (manual only: apps using them lose their device). Defaults that
 /// point at them go back to the ones saved when streaming started. Returns how many were removed.
 pub async fn remove_headset_devices() -> usize {
+    restore_audio_routing().await;
     let _g = devices_lock().lock().await;
-    let state = load_routing_state();
-    for (kind, node) in [
-        (DefaultKind::Sink, HEADSET_SPEAKER_NODE),
-        (DefaultKind::Source, HEADSET_MIC_NODE),
-    ] {
-        if get_configured_default(kind).await.as_deref() == Some(node) {
-            let saved = state.get(kind.state_key()).and_then(|v| v.as_str());
-            set_configured_default(kind, saved).await;
-        }
-    }
     let Some(modules) = pactl(&["list", "short", "modules"]).await else {
         return 0;
     };
@@ -554,8 +681,15 @@ pub fn spawn_audio_sender(
     mut stop_rx: watch::Receiver<bool>,
     routing: AudioRouting,
 ) {
+    let epoch = current_routing_epoch();
     tokio::spawn(async move {
+        if *stop_rx.borrow() || current_routing_epoch() != epoch {
+            return;
+        }
         let headset_sink = !routing.keep_pc_output && ensure_headset_speaker().await;
+        if *stop_rx.borrow() || current_routing_epoch() != epoch {
+            return;
+        }
         let mut cmd = Command::new("pw-cat");
         cmd.args([
             "--record",
@@ -587,8 +721,17 @@ pub fn spawn_audio_sender(
                     headset_only = !routing.keep_pc_output,
                     "started PipeWire desktop audio capture (48kHz s16le 2ch)"
                 );
-                if headset_sink {
-                    acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
+                let acquired = if headset_sink {
+                    acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE, epoch, &stop_rx).await
+                } else {
+                    false
+                };
+                if *stop_rx.borrow() || current_routing_epoch() != epoch {
+                    if acquired {
+                        release_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
+                    }
+                    let _ = proc.kill().await;
+                    return;
                 }
                 tokio::spawn(publish_audio_nodes());
                 let mut stdout = proc.stdout.take().unwrap();
@@ -631,7 +774,7 @@ pub fn spawn_audio_sender(
                     channel = channel.load(Ordering::Relaxed),
                     reason, "PipeWire desktop audio capture stopped"
                 );
-                if headset_sink {
+                if acquired {
                     release_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE).await;
                 }
                 let _ = proc.kill().await;
@@ -658,7 +801,11 @@ pub fn spawn_audio_receiver(
     mut stop_rx: watch::Receiver<bool>,
     routing: AudioRouting,
 ) {
+    let epoch = current_routing_epoch();
     tokio::spawn(async move {
+        if *stop_rx.borrow() || current_routing_epoch() != epoch {
+            return;
+        }
         // The pipe source is the device apps record from; it is never linked to the PC speakers
         // (no feedback loop). Written with non-blocking `write(2)` (see `write_mic_pcm`): an
         // awaited write would hang once the FIFO fills while nothing records, and this task would
@@ -683,14 +830,27 @@ pub fn spawn_audio_receiver(
                 None
             }
         };
-        if fifo.is_some() {
+        if *stop_rx.borrow() || current_routing_epoch() != epoch {
+            return;
+        }
+        let acquired = if fifo.is_some() {
             info!(
                 default_input = !routing.keep_pc_mic,
                 "started PICO headset microphone source"
             );
             if !routing.keep_pc_mic {
-                acquire_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
+                acquire_default(DefaultKind::Source, HEADSET_MIC_NODE, epoch, &stop_rx).await
+            } else {
+                false
             }
+        } else {
+            false
+        };
+        if *stop_rx.borrow() || current_routing_epoch() != epoch {
+            if acquired {
+                release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
+            }
+            return;
         }
         let mut mic_bytes: u64 = 0;
         let mut dropped_bytes: u64 = 0;
@@ -755,7 +915,7 @@ pub fn spawn_audio_receiver(
             }
         }
         // The device stays; only the default goes back.
-        if fifo.is_some() && !routing.keep_pc_mic {
+        if acquired {
             release_default(DefaultKind::Source, HEADSET_MIC_NODE).await;
         }
         drop(mic_queue);
@@ -834,5 +994,135 @@ mod tests {
             libc::close(fds[0]);
             libc::close(fds[1]);
         }
+    }
+
+    #[test]
+    fn should_restore_default_respects_user_override_and_catches_autopick() {
+        assert!(should_restore_default(
+            Some(HEADSET_SPEAKER_NODE),
+            Some(HEADSET_SPEAKER_NODE),
+            HEADSET_SPEAKER_NODE,
+        ));
+        assert!(should_restore_default(
+            Some(HEADSET_SPEAKER_NODE),
+            Some("alsa_output.speaker"),
+            HEADSET_SPEAKER_NODE,
+        ));
+        assert!(should_restore_default(
+            None,
+            Some(HEADSET_MIC_NODE),
+            HEADSET_MIC_NODE,
+        ));
+        assert!(!should_restore_default(
+            Some("alsa_output.hdmi"),
+            Some("alsa_output.hdmi"),
+            HEADSET_SPEAKER_NODE,
+        ));
+        assert!(!should_restore_default(
+            None,
+            Some("alsa_input.mic"),
+            HEADSET_MIC_NODE,
+        ));
+    }
+
+    #[test]
+    fn select_fallback_default_prefers_highest_priority_hardware_device() {
+        let dump: Vec<serde_json::Value> = serde_json::from_value(serde_json::json!([
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "node.name": HEADSET_SPEAKER_NODE,
+                        "media.class": "Audio/Sink",
+                        "priority.session": 2000
+                    }
+                }
+            },
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "node.name": "superwhisper_muffle",
+                        "media.class": "Audio/Sink",
+                        "priority.session": 5000
+                    }
+                }
+            },
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "node.name": "alsa_output.hdmi1",
+                        "media.class": "Audio/Sink",
+                        "device.class": "sound",
+                        "priority.session": 705,
+                        "priority.driver": 705
+                    }
+                }
+            },
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "node.name": "alsa_output.speaker",
+                        "media.class": "Audio/Sink",
+                        "device.class": "sound",
+                        "priority.session": 1009,
+                        "priority.driver": 1009
+                    }
+                }
+            },
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "node.name": HEADSET_MIC_NODE,
+                        "media.class": "Audio/Source",
+                        "priority.session": 2000,
+                        "priority.driver": 50000
+                    }
+                }
+            },
+            {
+                "type": "PipeWire:Interface:Node",
+                "info": {
+                    "props": {
+                        "node.name": "alsa_input.mic1",
+                        "media.class": "Audio/Source",
+                        "device.class": "sound",
+                        "priority.session": "1648",
+                        "priority.driver": 1648
+                    }
+                }
+            }
+        ]))
+        .unwrap();
+
+        assert_eq!(
+            select_fallback_default_from_pw_dump(&dump, "Audio/Sink", HEADSET_SPEAKER_NODE)
+                .as_deref(),
+            Some("alsa_output.speaker")
+        );
+        assert_eq!(
+            select_fallback_default_from_pw_dump(&dump, "Audio/Source", HEADSET_MIC_NODE)
+                .as_deref(),
+            Some("alsa_input.mic1")
+        );
+    }
+
+    #[tokio::test]
+    async fn cancel_audio_routing_blocks_stale_acquire() {
+        let epoch = current_routing_epoch();
+        let (_stop_tx, stop_rx) = watch::channel(false);
+        cancel_audio_routing();
+        assert!(
+            !acquire_default(DefaultKind::Sink, HEADSET_SPEAKER_NODE, epoch, &stop_rx).await
+        );
+        let (stop_tx2, stop_rx2) = watch::channel(true);
+        let _ = stop_tx2;
+        let fresh_epoch = current_routing_epoch();
+        assert!(
+            !acquire_default(DefaultKind::Source, HEADSET_MIC_NODE, fresh_epoch, &stop_rx2).await
+        );
     }
 }

@@ -238,22 +238,33 @@ pub struct RuntimeHandle {
 
 impl RuntimeHandle {
     pub fn stop(&self) {
-        self.signal_stop();
+        if self.signal_stop() {
+            return;
+        }
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             let mgr = self.vdisp_mgr.clone();
             rt.spawn(async move {
-                mgr.close_all().await;
+                tokio::join!(
+                    mgr.close_all(),
+                    crate::media::audio::restore_audio_routing(),
+                );
             });
         }
     }
 
     pub async fn stop_and_wait(&self) {
         self.signal_stop();
-        self.vdisp_mgr.close_all().await;
+        tokio::join!(
+            self.vdisp_mgr.close_all(),
+            crate::media::audio::restore_audio_routing(),
+        );
     }
 
-    fn signal_stop(&self) {
+    fn signal_stop(&self) -> bool {
         let already_stopped = *self.stop_tx.borrow();
+        if !already_stopped {
+            crate::media::audio::cancel_audio_routing();
+        }
         self.clipboard_tx.send_replace(false);
         let _ = self.stop_tx.send(true);
         self.set_edge_capture(None);
@@ -268,6 +279,7 @@ impl RuntimeHandle {
             }
             st.push_log("PICO Connect service stopped");
         }
+        already_stopped
     }
 
     /// Unlike broadcast commands, revocation must reach lagging and connecting peers.
