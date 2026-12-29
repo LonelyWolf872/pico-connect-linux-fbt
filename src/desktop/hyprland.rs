@@ -182,6 +182,21 @@ fn logical_targets_from_physical(
         Axis::new(spans, default_inv_scale)
     };
 
+    // The two axis maps are not exact inverses once mixed-scale monitors share a row or column,
+    // so an axis the caller left alone keeps its live position instead of a recomputed one.
+    let current = physical_origins(monitors);
+    let anchor_now = current.get(&anchor_m.name).copied().unwrap_or_default();
+    let unmoved = |d: &DisplayInfo| {
+        let (x, y) = current.get(&d.display_name).copied().unwrap_or_default();
+        let same = |new: f32, new_anchor: f32, now: f32, now_anchor: f32| {
+            ((new - new_anchor) - (now - now_anchor)).abs() <= 1.0
+        };
+        (
+            same(d.origin_x, anchor_d.origin_x, x, anchor_now.0),
+            same(d.origin_y, anchor_d.origin_y, y, anchor_now.1),
+        )
+    };
+
     let inv_x = build_inv_axis(true);
     let inv_y = build_inv_axis(false);
     let base_x = inv_x.map(f64::from(anchor_d.origin_x));
@@ -189,12 +204,16 @@ fn logical_targets_from_physical(
 
     matched
         .iter()
-        .map(|(d, _)| {
+        .map(|(d, m)| {
+            let (keep_x, keep_y) = unmoved(d);
             let lx = (f64::from(anchor_m.x) + inv_x.map(f64::from(d.origin_x)) - base_x).round()
                 as i32;
             let ly = (f64::from(anchor_m.y) + inv_y.map(f64::from(d.origin_y)) - base_y).round()
                 as i32;
-            (d.display_name.clone(), (lx, ly))
+            (
+                d.display_name.clone(),
+                (if keep_x { m.x } else { lx }, if keep_y { m.y } else { ly }),
+            )
         })
         .collect()
 }
@@ -870,5 +889,39 @@ mod tests {
         assert_eq!(targets["HDMI-A-1"], (0, 0));
         assert_eq!(targets["pico-v3"], (-1920, 0));
         assert_eq!(targets["pico-v4"], (1920, 0));
+    }
+
+    #[test]
+    fn unchanged_mixed_scale_layout_moves_no_monitor() {
+        // 4K@2x above a laptop panel, with a 4/3-scaled virtual display on the left: creating or
+        // closing a virtual display sends this layout back unedited.
+        let monitors = vec![
+            mon("HDMI-A-1", 0, 0, 3840, 2160, 2.0, true),
+            mon("eDP-1", 192, 1080, 3072, 1920, 2.0, false),
+            mon("pico-v1", -1920, 0, 2560, 1440, 1.333333, false),
+        ];
+        let mut displays: Vec<DisplayInfo> = monitors
+            .iter()
+            .map(|m| DisplayInfo {
+                display_id: m.name.clone(),
+                display_name: m.name.clone(),
+                main_display: m.focused,
+                connected: true,
+                ..Default::default()
+            })
+            .collect();
+        apply_monitor_snapshot(&monitors, &mut displays);
+        let targets = logical_targets_from_physical(&monitors, &displays);
+        for m in &monitors {
+            assert_eq!(targets[&m.name], (m.x, m.y), "{}", m.name);
+        }
+
+        // Dragging only the virtual display leaves the physical monitors where they are.
+        let v = displays.iter_mut().find(|d| d.display_name == "pico-v1").unwrap();
+        v.origin_x = 3840.0;
+        let targets = logical_targets_from_physical(&monitors, &displays);
+        assert_eq!(targets["HDMI-A-1"], (0, 0));
+        assert_eq!(targets["eDP-1"], (192, 1080));
+        assert_eq!(targets["pico-v1"], (1920, 0));
     }
 }

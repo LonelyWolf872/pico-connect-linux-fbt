@@ -344,6 +344,14 @@ impl VideoFrameSplitter {
         }
     }
 
+    /// True once after a [`Self::flush`] turned out to have cut an access unit in two.
+    pub fn take_torn_flush(&mut self) -> bool {
+        match self {
+            Self::AnnexB(s) => std::mem::take(&mut s.torn_flush),
+            Self::Ivf(_) => false,
+        }
+    }
+
     pub fn flush(&mut self) -> Option<Bytes> {
         match self {
             Self::AnnexB(s) => s.flush(),
@@ -422,6 +430,9 @@ pub struct AnnexBAuSplitter {
     buf: BytesMut,
     pending_au: BytesMut,
     has_vcl_in_pending: bool,
+    /// The last access unit was flushed; the next bytes tell whether it was complete.
+    check_flush: bool,
+    torn_flush: bool,
 }
 
 impl AnnexBAuSplitter {
@@ -431,6 +442,8 @@ impl AnnexBAuSplitter {
             buf: BytesMut::with_capacity(512 * 1024),
             pending_au: BytesMut::with_capacity(256 * 1024),
             has_vcl_in_pending: false,
+            check_flush: false,
+            torn_flush: false,
         }
     }
 
@@ -438,6 +451,10 @@ impl AnnexBAuSplitter {
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
         let min_peek = self.min_peek();
+        if self.check_flush && self.buf.len() >= 4 + min_peek {
+            self.check_flush = false;
+            self.torn_flush = !self.at_new_au();
+        }
 
         while let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
             if first_pos > 0 {
@@ -505,6 +522,26 @@ impl AnnexBAuSplitter {
     /// lookahead buffer for the next start code. Never flushes lone parameter sets
     /// (VPS/SPS/PPS) without a VCL slice.
     pub fn flush(&mut self) -> Option<Bytes> {
+        let au = self.flush_pending();
+        self.check_flush |= au.is_some();
+        au
+    }
+
+    /// Whether the buffer starts with a NAL that can follow a complete access unit, rather than
+    /// the rest of a slice or another slice of the same picture.
+    fn at_new_au(&self) -> bool {
+        let Some((0, sc_len)) = find_start_code(&self.buf, 0) else {
+            return false;
+        };
+        let (starts_new_au, is_vcl) = self.classify_nal(
+            self.buf[sc_len],
+            self.buf[sc_len + 1],
+            self.buf.get(sc_len + 2).copied(),
+        );
+        starts_new_au || !is_vcl
+    }
+
+    fn flush_pending(&mut self) -> Option<Bytes> {
         if self.trailing_vcl() {
             let tail = self.buf.split();
             self.pending_au.extend_from_slice(&tail);
@@ -970,6 +1007,38 @@ mod tests {
         assert_eq!(multi.len(), slice1.len() + slice2.len());
         assert!(multi.starts_with(&slice1));
         assert!(multi.ends_with(&slice2));
+    }
+
+    #[test]
+    fn reports_a_flush_that_cut_a_frame() {
+        let frame = [0, 0, 0, 1, 0x02, 0x01, 0xD0, 0x33, 0x44, 0x55, 0x66, 0x77];
+        let second_slice = [0, 0, 0, 1, 0x02, 0x01, 0x20, 0x22];
+        let flushed = || {
+            let mut s = VideoFrameSplitter::new(VideoCodecType::KH265);
+            s.push(&frame);
+            assert!(s.flush().is_some());
+            assert!(!s.take_torn_flush());
+            s
+        };
+
+        let mut s = flushed();
+        s.push(&frame);
+        assert!(!s.take_torn_flush());
+
+        // The rest of the slice, then a further slice of the same picture.
+        for rest in [&[0x88u8; 16][..], &second_slice[..]] {
+            let mut s = flushed();
+            s.push(rest);
+            assert!(s.take_torn_flush());
+            assert!(!s.take_torn_flush());
+        }
+
+        // The tail of a cut frame is dropped; the next frame comes out whole.
+        let mut s = flushed();
+        s.push(&[0x88; 16]);
+        assert!(!s.has_flushable_au());
+        s.push(&frame);
+        assert_eq!(s.flush().as_deref(), Some(&frame[..]));
     }
 
     #[test]

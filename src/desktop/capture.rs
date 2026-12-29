@@ -308,7 +308,8 @@ fn dmabuf_args(
     // Without `-r`, wf-recorder leaves the output timebase at `1/1000000`, which
     // causes VA-API VBR/CBR rate control to compute a 1,000,000 fps budget and
     // collapse quality to ~0.4 Mbps (QP 51). Adding zero-latency `select` before
-    // `scale_vaapi` caps high-refresh panels (e.g. 165 Hz -> ~55 fps), and
+    // `scale_vaapi` caps high-refresh panels: one frame per 1/fps slot, so rates that are no
+    // multiple of <fps> (75, 144, 165 Hz) still reach it, and
     // trailing `settb=1/<fps>,setpts=N` restores an exact `1/<fps>` timebase and
     // monotonic PTS for VA-API rate control without introducing any frame queue.
     let (w, h) = if transform.swap {
@@ -325,7 +326,7 @@ fn dmabuf_args(
     let rate = cfg.bitrate_kbps.max(500);
     let gop = (fps / 2).max(15);
     let filter = format!(
-        "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.85/{fps})',scale_vaapi=w={w}:h={h}:format=nv12:mode=fast{},settb=1/{fps},setpts=N",
+        "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.85/{fps})+gt(floor(t*{fps}+0.1),floor(prev_selected_t*{fps}+0.1))',scale_vaapi=w={w}:h={h}:format=nv12:mode=fast{},settb=1/{fps},setpts=N",
         transform.filters
     );
     let mut args: Vec<String> = [
@@ -756,9 +757,13 @@ pub fn spawn_desktop_video_streamer(
             let mut frames_this_run: u64 = 0;
             let mut restart_for_keyframe = false;
 
-            const AU_IDLE_FLUSH: Duration = Duration::from_millis(2);
+            // A loaded CPU can pause the encoder in the middle of writing a frame. Each frame cut
+            // that way doubles the wait, up to the point where the next frame arrives first.
+            const AU_IDLE_FLUSH: Duration = Duration::from_millis(4);
+            const AU_IDLE_FLUSH_MAX: Duration = Duration::from_millis(100);
+            let mut au_idle_flush = AU_IDLE_FLUSH;
             let mut au_flush_armed = false;
-            let au_flush_sleep = tokio::time::sleep(AU_IDLE_FLUSH);
+            let au_flush_sleep = tokio::time::sleep(au_idle_flush);
             tokio::pin!(au_flush_sleep);
 
             let startup = tokio::time::sleep(Duration::from_secs(5));
@@ -802,10 +807,14 @@ pub fn spawn_desktop_video_streamer(
                                     frame_index = frame_index.wrapping_add(1);
                                     frames_this_run += 1;
                                 }
+                                if splitter.take_torn_flush() {
+                                    au_idle_flush = (au_idle_flush * 2).min(AU_IDLE_FLUSH_MAX);
+                                    debug!(display = %display_id, ?au_idle_flush, "frame was flushed before it was complete; waiting longer");
+                                }
                                 if splitter.has_flushable_au() {
                                     au_flush_sleep
                                         .as_mut()
-                                        .reset(tokio::time::Instant::now() + AU_IDLE_FLUSH);
+                                        .reset(tokio::time::Instant::now() + au_idle_flush);
                                     au_flush_armed = true;
                                 } else {
                                     au_flush_armed = false;
@@ -2475,7 +2484,7 @@ mod direct_screencopy_tests {
         ] {
             let args = dmabuf_args(&cfg, "DP-1", OutputTransform::parse(name).unwrap(), true);
             assert!(args.contains(&format!(
-                "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.85/60)',scale_vaapi=w={size}:format=nv12:mode=fast{rotate},settb=1/60,setpts=N"
+                "select='isnan(prev_selected_t)+gte(t-prev_selected_t,0.85/60)+gt(floor(t*60+0.1),floor(prev_selected_t*60+0.1))',scale_vaapi=w={size}:format=nv12:mode=fast{rotate},settb=1/60,setpts=N"
             )));
             assert!(args.contains(&"h264_vaapi".into()));
             assert!(args.windows(2).any(|p| p == ["-B", "60"]));
