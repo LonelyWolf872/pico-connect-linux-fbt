@@ -65,9 +65,9 @@ use crate::proto::ps_rpc::pico_connect::{
     StopDisplayDetectRequest, StopDisplayDetectResponse, StopDisplayStreamingRequest,
     StopDisplayStreamingResponse, StopSteamVrDriverRequest, StopSteamVrDriverResponse,
     StopSteamVrStreamingRequest, StopSteamVrStreamingResponse, StreamingContentType,
-    UpdateDesktopStreamingStatisticsEvent, UpdateDeviceStateEvent, UpdateDisplayLayoutEvent,
-    UpdateGameEnvStateEvent, UpdateSteamVrStateEvent, UpdateStreamingStatisticsEvent,
-    XrShellInputButtonEvent,
+    UpdateDesktopStreamingStatisticsEvent, UpdateDeviceStateEvent, UpdateDisplayEvent,
+    UpdateDisplayLayoutEvent, UpdateGameEnvStateEvent, UpdateSteamVrStateEvent,
+    UpdateStreamingStatisticsEvent, XrShellInputButtonEvent,
 };
 use crate::proto::ps_rpc::video_codec_config::{VideoBitDepth, VideoCodecType};
 use crate::proto::ps_rpc::{
@@ -2027,6 +2027,7 @@ impl PeerSession {
                     .await?;
             }
             TrackingControlCmd::UpdateDisplayLayout(displays) => {
+                let prev_visible = self.displays_for_hmd(&self.displays);
                 self.displays = displays.clone();
                 if self.cfg.sync_layout_to_os {
                     match apply_os_display_layout_async(displays.clone()).await {
@@ -2035,6 +2036,36 @@ impl PeerSession {
                     }
                 }
                 self.sync_displays_to_runtime();
+                let new_visible = self.displays_for_hmd(&self.displays);
+                let removed_ids: Vec<String> = prev_visible
+                    .iter()
+                    .filter(|old| !new_visible.iter().any(|cur| cur.display_id == old.display_id))
+                    .map(|old| old.display_id.clone())
+                    .collect();
+                if !removed_ids.is_empty() {
+                    self.stop_desktop_video_only(Some(&removed_ids));
+                    for old in prev_visible
+                        .iter()
+                        .filter(|old| removed_ids.contains(&old.display_id))
+                    {
+                        let ev = UpdateDisplayEvent {
+                            add_flag: false,
+                            display_info: Some(old.clone()),
+                        };
+                        self.send_switch_notify(event_types::UPDATE_DISPLAY, &ev)
+                            .await?;
+                    }
+                }
+                for cur in &new_visible {
+                    if !prev_visible.iter().any(|old| old.display_id == cur.display_id) {
+                        let ev = UpdateDisplayEvent {
+                            add_flag: true,
+                            display_info: Some(cur.clone()),
+                        };
+                        self.send_switch_notify(event_types::UPDATE_DISPLAY, &ev)
+                            .await?;
+                    }
+                }
                 self.publish_display_layout().await?;
             }
             TrackingControlCmd::SetTouchInput(enable) => {
@@ -2990,15 +3021,41 @@ impl PeerSession {
             }
             event_types::ADD_VIRTUAL_DISPLAY_REQ => {
                 let req = AddVirtualDisplayRequest::decode(em.contents.as_slice())?;
-                let fps = req.frame_rate.max(60) as u32;
+                let fps_cap = self.cfg.desktop_fps.clamp(15, 240);
+                let fps = if req.frame_rate > 0 {
+                    (req.frame_rate as u32).min(fps_cap)
+                } else {
+                    fps_cap
+                }
+                .max(15);
                 // Opening a KDE ScreenCast portal dialog requires desktop pointer interaction:
                 // unconditionally release PCH capture first and suppress re-capture until closed.
                 let _portal_guard = PortalDialogGuard::new(self.status.clone());
                 self.force_release_pch_to_pc().await;
                 let resp = match self.vdisp_mgr.create_virtual_display(1920, 1080, fps).await {
                     Ok((vdisp, _node_id)) => {
-                        self.displays.push(vdisp.clone());
+                        let new_id = vdisp.display_id.clone();
+                        let detect = tokio::task::spawn_blocking(detect_displays);
+                        let mut displays =
+                            match tokio::time::timeout(Duration::from_secs(1), detect).await {
+                                Ok(Ok(d)) if !d.is_empty() => d,
+                                _ => self
+                                    .displays
+                                    .iter()
+                                    .filter(|d| {
+                                        d.display_type != DisplayType::KDisplayTypePicoVirtual as i32
+                                    })
+                                    .cloned()
+                                    .collect(),
+                            };
+                        self.vdisp_mgr.merge_virtual_displays(&mut displays).await;
+                        self.displays = displays;
                         self.sync_displays_to_runtime();
+                        let vdisp = self
+                            .displays_for_hmd(&self.displays)
+                            .into_iter()
+                            .find(|d| d.display_id == new_id)
+                            .unwrap_or(vdisp);
                         push_runtime_log(
                             &self.status,
                             format!("Created virtual display: {}", vdisp.display_name),
@@ -3032,9 +3089,8 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
-                if let Some(display) = &resp.display_info {
-                    self.send_pch_window_map(Self::pch_window_map(display))
-                        .await?;
+                if resp.display_info.is_some() {
+                    self.publish_display_layout().await?;
                 }
             }
             event_types::CLOSE_DISPLAY_REQ => {
@@ -3043,12 +3099,21 @@ impl PeerSession {
                 for did in &req.display_id {
                     if self.vdisp_mgr.close_virtual_display(did).await {
                         self.stop_desktop_video_only(Some(std::slice::from_ref(did)));
-                        self.displays.retain(|d| d.display_id != *did);
-                        closed.push(did.clone());
+                        if let Some(pos) = self.displays.iter().position(|d| d.display_id == *did) {
+                            closed.push(self.displays.remove(pos));
+                        }
                         push_runtime_log(&self.status, format!("Closed virtual display: {did}"));
                     }
                 }
                 if !closed.is_empty() {
+                    let detect = tokio::task::spawn_blocking(detect_displays);
+                    if let Ok(Ok(mut displays)) =
+                        tokio::time::timeout(Duration::from_secs(1), detect).await
+                        && !displays.is_empty()
+                    {
+                        self.vdisp_mgr.merge_virtual_displays(&mut displays).await;
+                        self.displays = displays;
+                    }
                     self.sync_displays_to_runtime();
                 }
                 let resp = CloseDisplayResponse {
@@ -3063,14 +3128,19 @@ impl PeerSession {
                     &resp,
                 )
                 .await?;
-                for id in closed {
-                    if let Some(map) = self.pch_window_maps.get(&id) {
-                        self.send_pch_window_map(PchWindowMapEvent {
-                            delete: true,
-                            ..map.clone()
-                        })
+                // Notify the headset to remove each closed virtual display from its repository;
+                // without UpdateDisplayEvent(add_flag=false), Space Pro keeps closed virtual
+                // displays around as zombies and misplaces subsequent virtual displays.
+                for removed in &closed {
+                    let ev = UpdateDisplayEvent {
+                        add_flag: false,
+                        display_info: Some(removed.clone()),
+                    };
+                    self.send_switch_notify(event_types::UPDATE_DISPLAY, &ev)
                         .await?;
-                    }
+                }
+                if !closed.is_empty() {
+                    self.publish_display_layout().await?;
                 }
             }
             event_types::SET_DISPLAY_RESOLUTION_REQ => {
@@ -5643,6 +5713,90 @@ mod peer_version_tests {
         let request = PchRequestEvent::decode(request.contents.as_slice()).unwrap();
         assert!(request.active);
         assert_eq!(request.cursor_screen_object_id, 2);
+    }
+
+    #[tokio::test]
+    async fn update_display_layout_notifies_headset_when_virtual_display_added_or_removed() {
+        let mut s = wifi_session("swan", everything_on());
+        s.cfg.sync_layout_to_os = false;
+        s.app_connected = true;
+        s.remote_switch_channel = Some(7);
+        let phys = DisplayInfo {
+            display_id: "1".into(),
+            display_name: "HDMI-A-1".into(),
+            display_type: DisplayType::KDisplayTypePhysical as i32,
+            main_display: true,
+            connected: true,
+            origin_x: 0.0,
+            origin_y: 0.0,
+            current_resolution: Some(Resolution {
+                width: 3840.0,
+                height: 2160.0,
+                scale: 1.0,
+            }),
+            ..Default::default()
+        };
+        let virt = DisplayInfo {
+            display_id: "1001".into(),
+            display_name: "pico-v1".into(),
+            display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+            connected: true,
+            origin_x: 3840.0,
+            origin_y: 0.0,
+            current_resolution: Some(Resolution {
+                width: 3840.0,
+                height: 2160.0,
+                scale: 1.0,
+            }),
+            ..Default::default()
+        };
+        s.displays = vec![phys.clone()];
+        let (ctrl, mut packets) = mpsc::channel(16);
+        let (video, _frames) = mpsc::channel(1);
+        s.sender = PeerSender::new(ctrl, video, "test".into(), false);
+
+        fn recv_event(packets: &mut mpsc::Receiver<TransportPacket>, kind: &str) -> EventMessage {
+            let packet = packets.try_recv().unwrap();
+            assert_eq!(packet.channel, 7);
+            let event = EventMessage::decode(packet.payload.as_ref()).unwrap();
+            assert_eq!(event.event_type, kind.as_bytes());
+            event
+        }
+
+        // Adding a virtual display emits UpdateDisplayEvent(add=true), layout, and PCH maps.
+        s.apply_tracking_cmd(TrackingControlCmd::UpdateDisplayLayout(vec![
+            phys.clone(),
+            virt.clone(),
+        ]))
+        .await
+        .unwrap();
+        let added = recv_event(&mut packets, event_types::UPDATE_DISPLAY);
+        let added = UpdateDisplayEvent::decode(added.contents.as_slice()).unwrap();
+        assert!(added.add_flag);
+        assert_eq!(added.display_info.unwrap().display_id, "1001");
+        let layout = recv_event(&mut packets, event_types::UPDATE_DISPLAY_LAYOUT);
+        let layout = UpdateDisplayLayoutEvent::decode(layout.contents.as_slice()).unwrap();
+        assert_eq!(layout.display_info.len(), 2);
+        recv_event(&mut packets, event_types::PCH_WINDOW_MAP);
+        recv_event(&mut packets, event_types::PCH_WINDOW_MAP);
+        assert!(packets.try_recv().is_err());
+
+        // Removing the virtual display emits UpdateDisplayEvent(add=false), layout, and map delete.
+        s.apply_tracking_cmd(TrackingControlCmd::UpdateDisplayLayout(vec![phys]))
+            .await
+            .unwrap();
+        let removed = recv_event(&mut packets, event_types::UPDATE_DISPLAY);
+        let removed = UpdateDisplayEvent::decode(removed.contents.as_slice()).unwrap();
+        assert!(!removed.add_flag);
+        assert_eq!(removed.display_info.unwrap().display_id, "1001");
+        let layout = recv_event(&mut packets, event_types::UPDATE_DISPLAY_LAYOUT);
+        let layout = UpdateDisplayLayoutEvent::decode(layout.contents.as_slice()).unwrap();
+        assert_eq!(layout.display_info.len(), 1);
+        let map = recv_event(&mut packets, event_types::PCH_WINDOW_MAP);
+        let map = PchWindowMapEvent::decode(map.contents.as_slice()).unwrap();
+        assert_eq!(map.display_id, "1001");
+        assert!(map.delete);
+        assert!(packets.try_recv().is_err());
     }
 
     #[tokio::test]

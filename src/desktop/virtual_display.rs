@@ -137,6 +137,7 @@ pub struct VirtualDisplayManager {
     physical_notify: Arc<Notify>,
     wayfire_capture: Arc<Mutex<()>>,
     wayfire_virtual_creation: Arc<Mutex<()>>,
+    hyprland_virtual_creation: Arc<Mutex<()>>,
     wayfire_outputs: Arc<RwLock<Option<Arc<OutputRegistry>>>>,
     pending_wayfire_portal_cleanup: Arc<Mutex<HashMap<String, WayfirePortalCleanup>>>,
     portal_input: Option<(
@@ -159,6 +160,7 @@ impl Default for VirtualDisplayManager {
             physical_notify: Arc::new(Notify::new()),
             wayfire_capture: Arc::new(Mutex::new(())),
             wayfire_virtual_creation: Arc::new(Mutex::new(())),
+            hyprland_virtual_creation: Arc::new(Mutex::new(())),
             wayfire_outputs: Arc::new(RwLock::new(None)),
             pending_wayfire_portal_cleanup: Arc::new(Mutex::new(HashMap::new())),
             portal_input: None,
@@ -218,6 +220,23 @@ fn save_wayfire_virtual_token(path: &std::path::Path, token: &str) -> Result<()>
         let _ = std::fs::remove_file(temp);
     }
     result.context("saving the Wayfire virtual restore token")
+}
+
+/// Pick the lowest unused `pico-v<N>` output name (`pico-v1`, `pico-v2`, ...) so closing and
+/// recreating a virtual display reuses freed names instead of incrementing forever (`pico-v3`,
+/// `pico-v4`, ...), while internal `display_id` remains monotonic to avoid headset RPC races.
+fn next_hyprland_output_name(active: &HashMap<String, ActiveVirtualDisplay>) -> String {
+    let mut slot = 1u64;
+    loop {
+        let candidate = format!("{}{slot}", hyprland::VIRTUAL_PREFIX);
+        let in_use = active
+            .values()
+            .any(|v| v.hyprland_output.as_deref() == Some(candidate.as_str()));
+        if !in_use {
+            return candidate;
+        }
+        slot += 1;
+    }
 }
 
 impl VirtualDisplayManager {
@@ -306,13 +325,21 @@ impl VirtualDisplayManager {
         // via wlr-screencopy (`wf-recorder -o pico-vN`), bypassing xdg-desktop-portal-hyprland
         // and hyprland-preview-share-picker (which panics on headless outputs).
         if hyprland::active() {
-            let output_name = format!("{}{idx}", hyprland::VIRTUAL_PREFIX);
-            let mon = hyprland::create_headless_output(&output_name, width, height, fps)?;
+            let _creation = self.hyprland_virtual_creation.lock().await;
+            let output_name = {
+                let active = self.inner.lock().await;
+                next_hyprland_output_name(&active)
+            };
+            let create_name = output_name.clone();
+            let (mon, (ox, oy)) = tokio::task::spawn_blocking(move || {
+                hyprland::create_headless_output(&create_name, width, height, fps)
+            })
+            .await
+            .context("joining Hyprland headless output task")??;
             let (sw, sh) = mon
                 .as_ref()
-                .map(|m| (m.width, m.height))
+                .map(|m| m.upright_size())
                 .unwrap_or((width as i32, height as i32));
-            let (ox, oy) = mon.as_ref().map(|m| (m.x, m.y)).unwrap_or((1920, 0));
             // Physical pixels: the headset multiplies by `scale`, so keep it 1.0.
             let scale = 1.0;
             let info = DisplayInfo {
@@ -323,8 +350,8 @@ impl VirtualDisplayManager {
                 main_display: false,
                 connected: true,
                 capturable: Some(true),
-                origin_x: ox as f32,
-                origin_y: oy as f32,
+                origin_x: ox,
+                origin_y: oy,
                 current_resolution: Some(Resolution {
                     width: sw.max(320) as f32,
                     height: sh.max(240) as f32,
@@ -999,6 +1026,7 @@ impl VirtualDisplayManager {
     /// Close the ScreenCast session and remove any compositor output owned by the client.
     pub async fn close_virtual_display(&self, display_id: &str) -> bool {
         let _layout_update = self.wayfire_virtual_creation.lock().await;
+        let _hyprland_update = self.hyprland_virtual_creation.lock().await;
         let display = self.inner.lock().await.remove(display_id);
         let Some(mut display) = display else {
             let pending = self
@@ -1021,7 +1049,8 @@ impl VirtualDisplayManager {
         }
         crate::desktop::display::register_virtual_output(&display.info.display_name, None);
         if let Some(name) = display.hyprland_output {
-            hyprland::remove_headless_output(&name);
+            let _ = tokio::task::spawn_blocking(move || hyprland::remove_headless_output(&name))
+                .await;
         }
         info!(id = %display_id, "closed virtual display");
         true
@@ -1375,6 +1404,7 @@ impl VirtualDisplayManager {
     /// Close all active virtual displays and their Wayland ScreenCast portal sessions.
     pub async fn close_all(&self) {
         let _layout_update = self.wayfire_virtual_creation.lock().await;
+        let _hyprland_update = self.hyprland_virtual_creation.lock().await;
         self.retry_wayfire_portal_cleanup().await;
         if let Some(phys) = self.physical.lock().await.take() {
             let _ = phys.session.close().await;
@@ -1417,7 +1447,11 @@ impl VirtualDisplayManager {
             .unwrap_or_default();
         let mut active = self.inner.lock().await;
         let mut virtual_displays: Vec<_> = active.values_mut().collect();
-        virtual_displays.sort_unstable_by(|a, b| a.display_id.cmp(&b.display_id));
+        virtual_displays.sort_unstable_by(|a, b| {
+            let na = a.display_id.parse::<u64>().unwrap_or(u64::MAX);
+            let nb = b.display_id.parse::<u64>().unwrap_or(u64::MAX);
+            na.cmp(&nb).then_with(|| a.display_id.cmp(&b.display_id))
+        });
         for v in virtual_displays {
             let wayfire_output = v.wayfire_output.is_some() || v.wayfire_portal_output.is_some();
             if wayfire_output
@@ -1444,6 +1478,26 @@ impl VirtualDisplayManager {
                     .iter()
                     .any(|(_, name)| *name == display.display_name)
         });
+        drop(active);
+        if hyprland::active() && !displays.is_empty() {
+            let mut refreshed = std::mem::take(displays);
+            refreshed = tokio::task::spawn_blocking(move || {
+                hyprland::refresh_displays_layout(&mut refreshed);
+                refreshed
+            })
+            .await
+            .unwrap_or_default();
+            let mut active = self.inner.lock().await;
+            for d in &refreshed {
+                if let Some(v) = active.get_mut(&d.display_id) {
+                    v.info.origin_x = d.origin_x;
+                    v.info.origin_y = d.origin_y;
+                    v.info.current_resolution = d.current_resolution.clone();
+                    v.info.resolution_list = d.resolution_list.clone();
+                }
+            }
+            *displays = refreshed;
+        }
     }
 
     pub async fn uses_wayfire_monitor(&self, display_id: &str) -> bool {
@@ -1635,6 +1689,38 @@ mod wayfire_monitor_tests {
         discovered.clear();
         manager.merge_virtual_displays(&mut discovered).await;
         assert!(discovered.is_empty());
+    }
+
+    #[test]
+    fn hyprland_output_names_reuse_lowest_free_slot() {
+        let mk = |id: &str, out: &str| ActiveVirtualDisplay {
+            display_id: id.into(),
+            pipewire_node_id: 0,
+            info: DisplayInfo {
+                display_id: id.into(),
+                display_name: out.into(),
+                display_type: DisplayType::KDisplayTypePicoVirtual as i32,
+                ..Default::default()
+            },
+            proxy: None,
+            session: None,
+            hyprland_output: Some(out.into()),
+            wayfire_output: None,
+            wayfire_portal_output: None,
+        };
+        let mut active = HashMap::new();
+        assert_eq!(next_hyprland_output_name(&active), "pico-v1");
+        active.insert("1001".into(), mk("1001", "pico-v1"));
+        assert_eq!(next_hyprland_output_name(&active), "pico-v2");
+        active.insert("1002".into(), mk("1002", "pico-v2"));
+        assert_eq!(next_hyprland_output_name(&active), "pico-v3");
+        // Closing v2 and recreating reuses pico-v2 instead of jumping to pico-v3.
+        active.remove("1002");
+        assert_eq!(next_hyprland_output_name(&active), "pico-v2");
+        active.insert("1003".into(), mk("1003", "pico-v2"));
+        // Closing v1 reuses pico-v1.
+        active.remove("1001");
+        assert_eq!(next_hyprland_output_name(&active), "pico-v1");
     }
 }
 

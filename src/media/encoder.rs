@@ -336,6 +336,28 @@ impl VideoFrameSplitter {
             Self::Ivf(s) => s.push(data),
         }
     }
+
+    pub fn has_flushable_au(&self) -> bool {
+        match self {
+            Self::AnnexB(s) => s.has_flushable_au(),
+            Self::Ivf(_) => false,
+        }
+    }
+
+    /// True once after a [`Self::flush`] turned out to have cut an access unit in two.
+    pub fn take_torn_flush(&mut self) -> bool {
+        match self {
+            Self::AnnexB(s) => std::mem::take(&mut s.torn_flush),
+            Self::Ivf(_) => false,
+        }
+    }
+
+    pub fn flush(&mut self) -> Option<Bytes> {
+        match self {
+            Self::AnnexB(s) => s.flush(),
+            Self::Ivf(_) => None,
+        }
+    }
 }
 
 /// IVF container frame extractor for AV1 elementary OBU frames (`DKIF` 32-byte file header
@@ -408,6 +430,9 @@ pub struct AnnexBAuSplitter {
     buf: BytesMut,
     pending_au: BytesMut,
     has_vcl_in_pending: bool,
+    /// The last access unit was flushed; the next bytes tell whether it was complete.
+    check_flush: bool,
+    torn_flush: bool,
 }
 
 impl AnnexBAuSplitter {
@@ -417,17 +442,19 @@ impl AnnexBAuSplitter {
             buf: BytesMut::with_capacity(512 * 1024),
             pending_au: BytesMut::with_capacity(256 * 1024),
             has_vcl_in_pending: false,
+            check_flush: false,
+            torn_flush: false,
         }
     }
 
     pub fn push(&mut self, data: &[u8]) -> Vec<Bytes> {
         self.buf.extend_from_slice(data);
         let mut out = Vec::new();
-        let min_peek = if self.codec == VideoCodecType::KH265 {
-            3
-        } else {
-            2
-        };
+        let min_peek = self.min_peek();
+        if self.check_flush && self.buf.len() >= 4 + min_peek {
+            self.check_flush = false;
+            self.torn_flush = !self.at_new_au();
+        }
 
         while let Some((first_pos, first_len)) = find_start_code(&self.buf, 0) {
             if first_pos > 0 {
@@ -483,6 +510,73 @@ impl AnnexBAuSplitter {
         }
 
         out
+    }
+
+    /// Returns `true` when buffered bytes contain a VCL slice ready to be flushed
+    /// without waiting for the next access unit's start code.
+    pub fn has_flushable_au(&self) -> bool {
+        self.has_vcl_in_pending || self.trailing_vcl()
+    }
+
+    /// Flush a completed access unit whose final VCL NAL is still waiting in the
+    /// lookahead buffer for the next start code. Never flushes lone parameter sets
+    /// (VPS/SPS/PPS) without a VCL slice.
+    pub fn flush(&mut self) -> Option<Bytes> {
+        let au = self.flush_pending();
+        self.check_flush |= au.is_some();
+        au
+    }
+
+    /// Whether the buffer starts with a NAL that can follow a complete access unit, rather than
+    /// the rest of a slice or another slice of the same picture.
+    fn at_new_au(&self) -> bool {
+        let Some((0, sc_len)) = find_start_code(&self.buf, 0) else {
+            return false;
+        };
+        let (starts_new_au, is_vcl) = self.classify_nal(
+            self.buf[sc_len],
+            self.buf[sc_len + 1],
+            self.buf.get(sc_len + 2).copied(),
+        );
+        starts_new_au || !is_vcl
+    }
+
+    fn flush_pending(&mut self) -> Option<Bytes> {
+        if self.trailing_vcl() {
+            let tail = self.buf.split();
+            self.pending_au.extend_from_slice(&tail);
+            self.has_vcl_in_pending = false;
+            let au = self.pending_au.split().freeze();
+            return (!au.is_empty()).then_some(au);
+        }
+        if self.has_vcl_in_pending && !self.pending_au.is_empty() {
+            self.has_vcl_in_pending = false;
+            return Some(self.pending_au.split().freeze());
+        }
+        None
+    }
+
+    fn min_peek(&self) -> usize {
+        if self.codec == VideoCodecType::KH265 {
+            3
+        } else {
+            2
+        }
+    }
+
+    fn trailing_vcl(&self) -> bool {
+        let Some((0, sc_len)) = find_start_code(&self.buf, 0) else {
+            return false;
+        };
+        if self.buf.len() < sc_len + self.min_peek() {
+            return false;
+        }
+        let (_, is_vcl) = self.classify_nal(
+            self.buf[sc_len],
+            self.buf[sc_len + 1],
+            self.buf.get(sc_len + 2).copied(),
+        );
+        is_vcl
     }
 
     /// Returns `(starts_new_au, is_vcl)`.
@@ -871,6 +965,80 @@ mod tests {
         // Must contain VPS + both IDR slices together
         assert!(aus[0].starts_with(&[0, 0, 0, 1, 0x40]));
         assert!(aus[0].windows(4).any(|w| w == [0x26, 0x01, 0x20, 0x22]));
+    }
+
+    #[test]
+    fn flushes_trailing_access_unit_without_waiting_for_next_frame() {
+        let mut s = VideoFrameSplitter::new(VideoCodecType::KH265);
+        // Parameter sets alone must not flush without a VCL slice.
+        let mut headers = Vec::new();
+        headers.extend_from_slice(&[0, 0, 0, 1, 0x40, 0x01, 0x0C]); // VPS
+        headers.extend_from_slice(&[0, 0, 0, 1, 0x42, 0x01, 0x01]); // SPS
+        headers.extend_from_slice(&[0, 0, 0, 1, 0x44, 0x01, 0xC0]); // PPS
+        assert!(s.push(&headers).is_empty());
+        assert!(!s.has_flushable_au());
+        assert!(s.flush().is_none());
+
+        // Appending IDR slice makes the full keyframe AU flushable immediately.
+        let idr_slice = [0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x11];
+        assert!(s.push(&idr_slice).is_empty());
+        assert!(s.has_flushable_au());
+        let idr = s.flush().expect("complete IDR AU");
+        assert!(idr.starts_with(&[0, 0, 0, 1, 0x40]));
+        assert!(idr.ends_with(&idr_slice));
+        assert!(!s.has_flushable_au());
+        assert!(s.flush().is_none());
+
+        // Single trailing P-frame flushes cleanly as well.
+        let p_frame = [0, 0, 0, 1, 0x02, 0x01, 0xD0, 0x33];
+        assert!(s.push(&p_frame).is_empty());
+        assert!(s.has_flushable_au());
+        let p = s.flush().expect("complete P-frame AU");
+        assert_eq!(&p[..], &p_frame);
+        assert!(!s.has_flushable_au());
+
+        // Multi-slice frame across two pushes flushes as one AU.
+        let slice1 = [0, 0, 0, 1, 0x26, 0x01, 0xAF, 0x11];
+        let slice2 = [0, 0, 0, 1, 0x26, 0x01, 0x20, 0x22];
+        assert!(s.push(&slice1).is_empty());
+        assert!(s.push(&slice2).is_empty());
+        assert!(s.has_flushable_au());
+        let multi = s.flush().expect("multi-slice AU");
+        assert_eq!(multi.len(), slice1.len() + slice2.len());
+        assert!(multi.starts_with(&slice1));
+        assert!(multi.ends_with(&slice2));
+    }
+
+    #[test]
+    fn reports_a_flush_that_cut_a_frame() {
+        let frame = [0, 0, 0, 1, 0x02, 0x01, 0xD0, 0x33, 0x44, 0x55, 0x66, 0x77];
+        let second_slice = [0, 0, 0, 1, 0x02, 0x01, 0x20, 0x22];
+        let flushed = || {
+            let mut s = VideoFrameSplitter::new(VideoCodecType::KH265);
+            s.push(&frame);
+            assert!(s.flush().is_some());
+            assert!(!s.take_torn_flush());
+            s
+        };
+
+        let mut s = flushed();
+        s.push(&frame);
+        assert!(!s.take_torn_flush());
+
+        // The rest of the slice, then a further slice of the same picture.
+        for rest in [&[0x88u8; 16][..], &second_slice[..]] {
+            let mut s = flushed();
+            s.push(rest);
+            assert!(s.take_torn_flush());
+            assert!(!s.take_torn_flush());
+        }
+
+        // The tail of a cut frame is dropped; the next frame comes out whole.
+        let mut s = flushed();
+        s.push(&[0x88; 16]);
+        assert!(!s.has_flushable_au());
+        s.push(&frame);
+        assert_eq!(s.flush().as_deref(), Some(&frame[..]));
     }
 
     #[test]
