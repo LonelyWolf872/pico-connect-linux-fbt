@@ -123,6 +123,9 @@ impl Gui {
         self.send(TrackingControlCmd::SetHandTracking {
             enable: self.cfg.enable_hand_tracking,
         });
+        self.send(TrackingControlCmd::SetBodyTracking {
+            enable: self.cfg.enable_body_tracking,
+        });
         self.push_config();
     }
 

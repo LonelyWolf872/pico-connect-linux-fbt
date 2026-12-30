@@ -43,7 +43,7 @@ install -Dm644 packaging/linux/70-pico-connect-linux.rules "$STAGE/lib/udev/rule
 install -Dm644 packaging/linux/modules-load.conf "$STAGE/lib/modules-load.d/pico-connect-linux.conf"
 install -Dm644 packaging/linux/firewalld.xml "$STAGE/lib/firewalld/services/pico-connect-linux.xml"
 install -Dm644 packaging/linux/pico-connect-gui.desktop "$STAGE/share/applications/pico-connect-gui.desktop"
-install -Dm644 -t "$STAGE/share/doc/pico-connect-linux" README.md README_ZH.md
+install -Dm644 -t "$STAGE/share/doc/pico-connect-linux" README.md README_ZH.md docs/BODY_TRACKING.md
 install -Dm644 -t "$STAGE/share/licenses/pico-connect-linux" LICENSE NOTICE LICENSES/*
 install -Dm755 packaging/linux/install.sh "$STAGE/install.sh"
 echo "$VERSION" > "$STAGE/VERSION"

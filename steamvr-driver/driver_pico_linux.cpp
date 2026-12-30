@@ -52,7 +52,7 @@
 namespace {
 
 constexpr uint32_t kBridgeMagic = 0x5049434Fu; // "PICO"
-constexpr uint32_t kBridgeVersion = 10u;
+constexpr uint32_t kBridgeVersion = 11u;
 constexpr uint32_t kShmMagic = 0x50564B46u;    // "PVKF"
 constexpr uint32_t kEncodedMagic = 0x50454E43u; // "PENC"
 constexpr size_t kShmHeaderSize = 128;
@@ -62,6 +62,25 @@ constexpr size_t kShmSlotCapacity = 256u * 1024u * 1024u;
 constexpr size_t kShmTotalSize = kShmHeaderSize + kShmSlotCapacity;
 constexpr size_t kHandJointCount = 26;
 constexpr size_t kOpenVrBoneCount = 31;
+// Camera-based full body tracking: 8 generic trackers derived from the headset's body
+// skeleton (chest, waist, L/R elbow, L/R knee, L/R foot), like ALVR's FakeViveTracker.
+constexpr size_t kBodyTrackerCount = 8;
+
+// Order matches `BODY_TRACKER_BD_JOINTS` in `src/vr/session.rs`.
+struct BodyTrackerRole {
+    const char* serial;
+    const char* type; // SteamVR RegisteredDeviceType, like ALVR's "ALVR/tracker/<part>"
+};
+constexpr BodyTrackerRole kBodyTrackerRoles[kBodyTrackerCount] = {
+    {"PICO_TRACKER_CHEST_LINUX", "pico_linux/tracker/chest"},
+    {"PICO_TRACKER_WAIST_LINUX", "pico_linux/tracker/waist"},
+    {"PICO_TRACKER_L_ELBOW_LINUX", "pico_linux/tracker/left_elbow"},
+    {"PICO_TRACKER_R_ELBOW_LINUX", "pico_linux/tracker/right_elbow"},
+    {"PICO_TRACKER_L_KNEE_LINUX", "pico_linux/tracker/left_knee"},
+    {"PICO_TRACKER_R_KNEE_LINUX", "pico_linux/tracker/right_knee"},
+    {"PICO_TRACKER_L_FOOT_LINUX", "pico_linux/tracker/left_foot"},
+    {"PICO_TRACKER_R_FOOT_LINUX", "pico_linux/tracker/right_foot"},
+};
 
 // Must match `BridgeHandData` in `src/vr/steamvr_bridge.rs` (792 bytes).
 struct BridgeHandData {
@@ -87,7 +106,15 @@ inline bool HandDataLive(const BridgeHandData& hand) {
     return hand.active != 0 && (hand.joint_valid_mask & ((1u << 0) | (1u << 1))) != 0;
 }
 
-// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (2016 bytes).
+// Must match `BridgeBodyTrackerData` in `src/vr/steamvr_bridge.rs` (32 bytes).
+struct BridgeBodyTrackerData {
+    uint32_t active;
+    float pos[3];
+    float rot[4]; // x, y, z, w
+};
+static_assert(sizeof(BridgeBodyTrackerData) == 32, "BridgeBodyTrackerData must be 32 bytes");
+
+// Must match `BridgeTrackingPacket` in `src/vr/steamvr_bridge.rs` (2272 bytes).
 struct BridgeTrackingPacket {
     uint32_t magic;
     uint32_t version;
@@ -151,8 +178,9 @@ struct BridgeTrackingPacket {
     // (-Z forward, +Y up), meaningful when `gaze_valid` is 1.
     uint32_t gaze_valid;
     float gaze_dir[3];
+    BridgeBodyTrackerData body_trackers[kBodyTrackerCount];
 };
-static_assert(sizeof(BridgeTrackingPacket) == 2016, "BridgeTrackingPacket must be 2016 bytes");
+static_assert(sizeof(BridgeTrackingPacket) == 2272, "BridgeTrackingPacket must be 2272 bytes");
 
 // Wire header sent over `vr-encoded.sock` (followed immediately by `payload_len` NAL/OBU bytes).
 // Must match `EncodedEyePacketHeader` in `src/vr/steamvr_bridge.rs` (104 bytes).
@@ -6206,6 +6234,140 @@ private:
     vr::VRInputComponentHandle_t skeleton_ = vr::k_ulInvalidInputComponentHandle;
 };
 
+// One SteamVR generic tracker for camera-based full body tracking: the headset's body
+// skeleton (`BodyJointLocationsEvent`) is mapped onto kBodyTrackerCount of these in Rust
+// (see `BODY_TRACKER_BD_JOINTS`). Properties mirror ALVR's FakeViveTracker (Vive Tracker
+// look-alike) so SteamVR bindings and the dashboard treat them like real trackers.
+class PicoBodyTrackerDevice : public vr::ITrackedDeviceServerDriver {
+public:
+    explicit PicoBodyTrackerDevice(const BodyTrackerRole& role) : role_(role) {
+        pose_ = MakePose(false, nullptr, nullptr, nullptr, nullptr);
+        pose_.deviceIsConnected = false;
+        pose_.poseIsValid = false;
+        pose_.result = vr::TrackingResult_Running_OutOfRange;
+    }
+
+    vr::EVRInitError Activate(uint32_t unObjectId) override {
+        object_id_ = unObjectId;
+        prop_container_ = vr::VRProperties()->TrackedDeviceToPropertyContainer(unObjectId);
+
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_TrackingSystemName_String,
+                                              "pico_linux_tracker");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ModelNumber_String,
+                                              "PICO Body Tracker");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_SerialNumber_String,
+                                              role_.serial);
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_RenderModelName_String,
+                                              "{htc}vr_tracker_vive_1_0");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ManufacturerName_String,
+                                              "PICO");
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_RegisteredDeviceType_String,
+                                              role_.type);
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_InputProfilePath_String,
+                                              "{htc}/input/vive_tracker_profile.json");
+        vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_DeviceClass_Int32,
+                                             vr::TrackedDeviceClass_GenericTracker);
+        vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerRoleHint_Int32,
+                                             vr::TrackedControllerRole_Invalid);
+        vr::VRProperties()->SetInt32Property(prop_container_,
+                                             vr::Prop_ControllerHandSelectionPriority_Int32, -1);
+        // The body skeleton comes from the headset's cameras: no IMU of its own, so SteamVR
+        // must not extrapolate between samples (same reason as the tracked hands).
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceHasNoIMU_Bool, true);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_WillDriftInYaw_Bool, false);
+        // Wireless-tracker dressing like ALVR's FakeViveTracker so apps show them as
+        // battery-powered trackers instead of wired peripherals.
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceIsWireless_Bool, true);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_DeviceIsCharging_Bool, false);
+        vr::VRProperties()->SetFloatProperty(prop_container_,
+                                             vr::Prop_DeviceBatteryPercentage_Float, 1.0f);
+        vr::VRProperties()->SetBoolProperty(prop_container_,
+                                            vr::Prop_DeviceProvidesBatteryStatus_Bool, true);
+        vr::VRProperties()->SetBoolProperty(prop_container_, vr::Prop_Identifiable_Bool, false);
+
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_NamedIconPathDeviceOff_String,
+                                              "{htc}/icons/tracker_status_off.png");
+        vr::VRProperties()->SetStringProperty(prop_container_,
+                                              vr::Prop_NamedIconPathDeviceSearching_String,
+                                              "{htc}/icons/tracker_status_searching.gif");
+        vr::VRProperties()->SetStringProperty(prop_container_,
+                                              vr::Prop_NamedIconPathDeviceSearchingAlert_String,
+                                              "{htc}/icons/tracker_status_searching_alert.gif");
+        vr::VRProperties()->SetStringProperty(prop_container_,
+                                              vr::Prop_NamedIconPathDeviceReady_String,
+                                              "{htc}/icons/tracker_status_ready.png");
+        vr::VRProperties()->SetStringProperty(prop_container_,
+                                              vr::Prop_NamedIconPathDeviceReadyAlert_String,
+                                              "{htc}/icons/tracker_status_ready_alert.png");
+        vr::VRProperties()->SetStringProperty(prop_container_,
+                                              vr::Prop_NamedIconPathDeviceNotReady_String,
+                                              "{htc}/icons/tracker_status_error.png");
+        vr::VRProperties()->SetStringProperty(prop_container_,
+                                              vr::Prop_NamedIconPathDeviceStandby_String,
+                                              "{htc}/icons/tracker_status_standby.png");
+        vr::VRProperties()->SetStringProperty(prop_container_,
+                                              vr::Prop_NamedIconPathDeviceAlertLow_String,
+                                              "{htc}/icons/tracker_status_ready_low.png");
+
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, pose_, sizeof(vr::DriverPose_t));
+        if (auto* log = vr::VRDriverLog()) {
+            char msg[128];
+            std::snprintf(msg, sizeof(msg), "[pico_linux] body tracker %s Activate\n", role_.serial);
+            log->Log(msg);
+        }
+        return vr::VRInitError_None;
+    }
+
+    void Deactivate() override { object_id_ = vr::k_unTrackedDeviceIndexInvalid; }
+    void EnterStandby() override {}
+    void* GetComponent(const char*) override { return nullptr; }
+    void DebugRequest(const char*, char* buf, uint32_t sz) override {
+        if (sz > 0) buf[0] = 0;
+    }
+
+    vr::DriverPose_t GetPose() override {
+        std::lock_guard<std::mutex> lk(mu_);
+        return pose_;
+    }
+
+    void UpdateFromBridge(const BridgeBodyTrackerData& tracker) {
+        if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        if (tracker.active == 0) {
+            if (was_connected_) {
+                vr::DriverPose_t p = MakePose(false, nullptr, nullptr, nullptr, nullptr);
+                p.deviceIsConnected = false;
+                p.poseIsValid = false;
+                p.result = vr::TrackingResult_Running_OutOfRange;
+                {
+                    std::lock_guard<std::mutex> lk(mu_);
+                    pose_ = p;
+                }
+                vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+                was_connected_ = false;
+            }
+            return;
+        }
+        // Body samples arrive at the HMD pose rate; only act on fresh ones.
+        if (was_connected_ && std::memcmp(&tracker, &last_raw_, sizeof(tracker)) == 0) return;
+        last_raw_ = tracker;
+        vr::DriverPose_t p = MakePose(true, tracker.pos, tracker.rot, nullptr, nullptr);
+        {
+            std::lock_guard<std::mutex> lk(mu_);
+            pose_ = p;
+        }
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+        was_connected_ = true;
+    }
+
+    BodyTrackerRole role_;
+    bool was_connected_ = false;
+    BridgeBodyTrackerData last_raw_{};
+    uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+    vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;
+    std::mutex mu_;
+    vr::DriverPose_t pose_{};
+};
+
 class PicoServerDriverProvider : public vr::IServerTrackedDeviceProvider {
 public:
     vr::EVRInitError Init(vr::IVRDriverContext* pDriverContext) override {
@@ -6223,6 +6385,11 @@ public:
         right_ctrl_ = new PicoControllerDevice(false);
         left_hand_ = new PicoHandDevice(true);
         right_hand_ = new PicoHandDevice(false);
+        // Body trackers are registered lazily on the first live skeleton sample (RunFrame),
+        // like the hands, so sessions without full body tracking do not see 8 trackers.
+        for (size_t i = 0; i < kBodyTrackerCount; ++i) {
+            body_trackers_[i] = new PicoBodyTrackerDevice(kBodyTrackerRoles[i]);
+        }
 
         vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HMD_LINUX", vr::TrackedDeviceClass_HMD, hmd_);
         vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_CTRL_L_LINUX", vr::TrackedDeviceClass_Controller, left_ctrl_);
@@ -6250,6 +6417,10 @@ public:
         delete right_ctrl_; right_ctrl_ = nullptr;
         delete left_hand_; left_hand_ = nullptr;
         delete right_hand_; right_hand_ = nullptr;
+        for (size_t i = 0; i < kBodyTrackerCount; ++i) {
+            delete body_trackers_[i];
+            body_trackers_[i] = nullptr;
+        }
         VR_CLEANUP_SERVER_DRIVER_CONTEXT();
     }
 
@@ -6265,6 +6436,15 @@ public:
             !right_hand_added_.load(std::memory_order_acquire) && right_hand_) {
             vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_R_LINUX", vr::TrackedDeviceClass_Controller, right_hand_);
             right_hand_added_.store(true, std::memory_order_release);
+        }
+        for (size_t i = 0; i < kBodyTrackerCount; ++i) {
+            if (want_body_tracker_add_[i].exchange(false, std::memory_order_acq_rel) &&
+                !body_tracker_added_[i].load(std::memory_order_acquire) && body_trackers_[i]) {
+                vr::VRServerDriverHost()->TrackedDeviceAdded(kBodyTrackerRoles[i].serial,
+                                                             vr::TrackedDeviceClass_GenericTracker,
+                                                             body_trackers_[i]);
+                body_tracker_added_[i].store(true, std::memory_order_release);
+            }
         }
         SendDpStatus();
         vr::VREvent_t ev{};
@@ -6397,6 +6577,14 @@ private:
                         want_right_hand_add_.store(true, std::memory_order_release);
                     }
                 }
+                for (size_t i = 0; i < kBodyTrackerCount; ++i) {
+                    if (!body_trackers_[i]) continue;
+                    if (body_tracker_added_[i].load(std::memory_order_acquire)) {
+                        body_trackers_[i]->UpdateFromBridge(pkt.body_trackers[i]);
+                    } else if (pkt.body_trackers[i].active != 0) {
+                        want_body_tracker_add_[i].store(true, std::memory_order_release);
+                    }
+                }
             }
 
             left_hand_prio_.Reset();
@@ -6418,6 +6606,9 @@ private:
     std::atomic<bool> right_hand_added_{false};
     std::atomic<bool> want_left_hand_add_{false};
     std::atomic<bool> want_right_hand_add_{false};
+    PicoBodyTrackerDevice* body_trackers_[kBodyTrackerCount] = {};
+    std::atomic<bool> body_tracker_added_[kBodyTrackerCount]{};
+    std::atomic<bool> want_body_tracker_add_[kBodyTrackerCount]{};
     hg::HandPriority left_hand_prio_;
     hg::HandPriority right_hand_prio_;
     uint64_t left_ctrl_override_until_ = 0;
