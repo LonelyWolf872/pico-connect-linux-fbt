@@ -4052,6 +4052,9 @@ impl PeerSession {
                             if self.cfg.enable_hand_tracking {
                                 let _ = self.send_hand_tracking_state(true).await;
                             }
+                            if self.cfg.enable_body_tracking {
+                                let _ = self.send_body_tracking_state(true).await;
+                            }
                         }
                     }
                 }
@@ -4194,7 +4197,11 @@ impl PeerSession {
                 }
             }
             event_types::BODY_JOINT_LOCATIONS => {
-                if let Ok(ev) = BodyJointLocationsEvent::decode(em.contents.as_slice()) {
+                if let Ok(ev) = BodyJointLocationsEvent::decode(em.contents.as_slice())
+                    // In-flight skeleton events must not resurrect trackers after FBT was
+                    // switched off; `set_body_tracking_active(false)` already cleared them.
+                    && self.cfg.enable_body_tracking
+                {
                     self.vr_hub.on_body_tracking(&ev);
                 }
             }

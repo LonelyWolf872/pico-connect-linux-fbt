@@ -28,6 +28,10 @@ use crate::vr::session::{
 pub const BRIDGE_MAGIC: u32 = 0x5049_434F; // "PICO"
 /// Driver -> GUI DP output status record (`BridgeDpStatusPacket`, same 20 bytes as haptics).
 pub const DP_STATUS_MAGIC: u32 = 0x5044_5354; // "PDST"
+/// Bridge record protocol version; must equal `kBridgeVersion` in
+/// `steamvr-driver/driver_pico_linux.cpp`. The record size is part of the ABI, so a driver
+/// reading a mismatched version drops the connection and reconnects instead of
+/// desynchronising mid-record.
 pub const BRIDGE_VERSION: u32 = 11;
 pub const SHM_MAGIC: u32 = 0x5056_4B46; // "PVKF" (PICO Vulkan Frame)
 pub const ENCODED_MAGIC: u32 = 0x5045_4E43; // "PENC" (Zero-copy NVENC encoded eye frame)

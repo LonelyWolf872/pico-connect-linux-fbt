@@ -6248,7 +6248,7 @@ public:
     }
 
     vr::EVRInitError Activate(uint32_t unObjectId) override {
-        object_id_ = unObjectId;
+        object_id_.store(unObjectId, std::memory_order_release);
         prop_container_ = vr::VRProperties()->TrackedDeviceToPropertyContainer(unObjectId);
 
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_TrackingSystemName_String,
@@ -6309,7 +6309,7 @@ public:
                                               vr::Prop_NamedIconPathDeviceAlertLow_String,
                                               "{htc}/icons/tracker_status_ready_low.png");
 
-        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, pose_, sizeof(vr::DriverPose_t));
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(unObjectId, pose_, sizeof(vr::DriverPose_t));
         if (auto* log = vr::VRDriverLog()) {
             char msg[128];
             std::snprintf(msg, sizeof(msg), "[pico_linux] body tracker %s Activate\n", role_.serial);
@@ -6318,7 +6318,7 @@ public:
         return vr::VRInitError_None;
     }
 
-    void Deactivate() override { object_id_ = vr::k_unTrackedDeviceIndexInvalid; }
+    void Deactivate() override { object_id_.store(vr::k_unTrackedDeviceIndexInvalid, std::memory_order_release); }
     void EnterStandby() override {}
     void* GetComponent(const char*) override { return nullptr; }
     void DebugRequest(const char*, char* buf, uint32_t sz) override {
@@ -6331,7 +6331,8 @@ public:
     }
 
     void UpdateFromBridge(const BridgeBodyTrackerData& tracker) {
-        if (object_id_ == vr::k_unTrackedDeviceIndexInvalid) return;
+        const uint32_t object_id = object_id_.load(std::memory_order_acquire);
+        if (object_id == vr::k_unTrackedDeviceIndexInvalid) return;
         if (tracker.active == 0) {
             if (was_connected_) {
                 vr::DriverPose_t p = MakePose(false, nullptr, nullptr, nullptr, nullptr);
@@ -6342,7 +6343,7 @@ public:
                     std::lock_guard<std::mutex> lk(mu_);
                     pose_ = p;
                 }
-                vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+                vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id, p, sizeof(vr::DriverPose_t));
                 was_connected_ = false;
             }
             return;
@@ -6355,14 +6356,16 @@ public:
             std::lock_guard<std::mutex> lk(mu_);
             pose_ = p;
         }
-        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id_, p, sizeof(vr::DriverPose_t));
+        vr::VRServerDriverHost()->TrackedDevicePoseUpdated(object_id, p, sizeof(vr::DriverPose_t));
         was_connected_ = true;
     }
 
     BodyTrackerRole role_;
     bool was_connected_ = false;
     BridgeBodyTrackerData last_raw_{};
-    uint32_t object_id_ = vr::k_unTrackedDeviceIndexInvalid;
+    // Activate/Deactivate run on SteamVR's thread while UpdateFromBridge runs on the bridge
+    // thread, so the device index must be shared atomically.
+    std::atomic<uint32_t> object_id_{vr::k_unTrackedDeviceIndexInvalid};
     vr::PropertyContainerHandle_t prop_container_ = vr::k_ulInvalidPropertyContainer;
     std::mutex mu_;
     vr::DriverPose_t pose_{};
@@ -6429,21 +6432,32 @@ public:
     void RunFrame() override {
         if (want_left_hand_add_.exchange(false, std::memory_order_acq_rel) &&
             !left_hand_added_.load(std::memory_order_acquire) && left_hand_) {
-            vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_L_LINUX", vr::TrackedDeviceClass_Controller, left_hand_);
-            left_hand_added_.store(true, std::memory_order_release);
+            if (vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_L_LINUX", vr::TrackedDeviceClass_Controller, left_hand_)) {
+                left_hand_added_.store(true, std::memory_order_release);
+            } else {
+                want_left_hand_add_.store(true, std::memory_order_release);
+            }
         }
         if (want_right_hand_add_.exchange(false, std::memory_order_acq_rel) &&
             !right_hand_added_.load(std::memory_order_acquire) && right_hand_) {
-            vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_R_LINUX", vr::TrackedDeviceClass_Controller, right_hand_);
-            right_hand_added_.store(true, std::memory_order_release);
+            if (vr::VRServerDriverHost()->TrackedDeviceAdded("PICO_HAND_R_LINUX", vr::TrackedDeviceClass_Controller, right_hand_)) {
+                right_hand_added_.store(true, std::memory_order_release);
+            } else {
+                want_right_hand_add_.store(true, std::memory_order_release);
+            }
         }
         for (size_t i = 0; i < kBodyTrackerCount; ++i) {
             if (want_body_tracker_add_[i].exchange(false, std::memory_order_acq_rel) &&
                 !body_tracker_added_[i].load(std::memory_order_acquire) && body_trackers_[i]) {
-                vr::VRServerDriverHost()->TrackedDeviceAdded(kBodyTrackerRoles[i].serial,
-                                                             vr::TrackedDeviceClass_GenericTracker,
-                                                             body_trackers_[i]);
-                body_tracker_added_[i].store(true, std::memory_order_release);
+                if (vr::VRServerDriverHost()->TrackedDeviceAdded(kBodyTrackerRoles[i].serial,
+                                                                 vr::TrackedDeviceClass_GenericTracker,
+                                                                 body_trackers_[i])) {
+                    body_tracker_added_[i].store(true, std::memory_order_release);
+                } else {
+                    // SteamVR rejected the registration: ask again on a later frame instead of
+                    // treating the failure as success forever.
+                    want_body_tracker_add_[i].store(true, std::memory_order_release);
+                }
             }
         }
         SendDpStatus();
@@ -6531,7 +6545,20 @@ private:
                     got += static_cast<size_t>(n);
                 }
                 if (got != sizeof(pkt)) break;
-                if (pkt.magic != kBridgeMagic || pkt.version != kBridgeVersion) continue;
+                if (pkt.magic != kBridgeMagic || pkt.version != kBridgeVersion) {
+                    // Mixed versions (partial upgrade): the peer's fixed-size records no longer
+                    // match ours, so every later read would start mid-record and never recover.
+                    // Drop the connection instead; the reconnect loop opens a fresh stream that
+                    // starts at a record boundary and keeps retrying until versions match.
+                    if (!bridge_mismatch_logged_) {
+                        bridge_mismatch_logged_ = true;
+                        if (auto* log = vr::VRDriverLog()) {
+                            log->Log("[pico_linux] bridge version mismatch, reconnecting\n");
+                        }
+                    }
+                    break;
+                }
+                bridge_mismatch_logged_ = false;
 
                 if (hmd_) hmd_->UpdateFromBridge(pkt);
                 // Hands decide the input mode. PICO 4 Ultra keeps the controllers tracked while the
@@ -6617,6 +6644,7 @@ private:
     std::thread io_thread_;
     std::mutex sock_mu_;
     int sock_fd_ = -1;
+    bool bridge_mismatch_logged_ = false; // bridge thread only; one log line per mismatch episode
     uint32_t dp_status_sent_ = UINT32_MAX;
     uint32_t dp_modesets_sent_ = UINT32_MAX;
     std::chrono::steady_clock::time_point dp_status_sent_at_{};

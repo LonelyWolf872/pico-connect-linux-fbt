@@ -1528,29 +1528,37 @@ impl VrTrackingHub {
     }
 
     pub fn set_body_tracking_active(&self, active: bool) {
-        let mut st = self.state.write().unwrap();
-        st.body_tracking_active = active;
-        if !active {
-            for t in &mut st.body_trackers {
-                t.clear_active();
+        {
+            let mut st = self.state.write().unwrap();
+            st.body_tracking_active = active;
+            if !active {
+                for t in &mut st.body_trackers {
+                    t.clear_active();
+                }
             }
         }
+        // IPC subscribers must observe the cleared poses; without a broadcast they keep
+        // rendering the last active snapshot until some later event happens to arrive.
+        self.broadcast_ipc();
     }
 
     /// Clear transient VR controller & hand tracking active flags (called on VR stop or disconnect).
     pub fn reset_tracking_inputs(&self) {
-        let mut st = self.state.write().unwrap();
-        st.left_controller_pose.active = false;
-        st.right_controller_pose.active = false;
-        st.left_controller.clear_inputs();
-        st.right_controller.clear_inputs();
-        st.hand_tracking_active = false;
-        st.left_hand.clear_active();
-        st.right_hand.clear_active();
-        st.body_tracking_active = false;
-        for t in &mut st.body_trackers {
-            t.clear_active();
+        {
+            let mut st = self.state.write().unwrap();
+            st.left_controller_pose.active = false;
+            st.right_controller_pose.active = false;
+            st.left_controller.clear_inputs();
+            st.right_controller.clear_inputs();
+            st.hand_tracking_active = false;
+            st.left_hand.clear_active();
+            st.right_hand.clear_active();
+            st.body_tracking_active = false;
+            for t in &mut st.body_trackers {
+                t.clear_active();
+            }
         }
+        self.broadcast_ipc();
     }
 
     fn broadcast_ipc(&self) {
