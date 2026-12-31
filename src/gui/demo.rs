@@ -37,6 +37,10 @@ pub const SCENES: &[Scene] = &[
     }),
     ("desktop", |s| s.page = Page::Desktop),
     ("tracking", |s| s.page = Page::Tracking),
+    ("fbt", |s| {
+        s.cfg.enable_body_tracking = true;
+        s.page = Page::Fbt;
+    }),
     ("steamvr", |s| s.page = Page::SteamVr),
     ("logs", |s| s.page = Page::Logs),
     ("toast", |s| s.toast("Display list refreshed", true)),
@@ -120,6 +124,24 @@ pub fn fill(s: &mut Gui) {
     vr.eye.left_gaze_2d = [0.58, 0.44];
     vr.eye.right_gaze_2d = [0.62, 0.46];
     vr.hand_tracking_active = false;
+    // A standing pose for the FBT page's skeleton sketch; the demo never ticks the hub, so
+    // the trackers simply stay as filled here.
+    vr.body_tracking_active = true;
+    let body_pts = [
+        [0.00_f32, 1.28, -0.05], // chest
+        [0.00, 1.02, -0.05],     // waist
+        [-0.28, 1.18, -0.02],    // left elbow
+        [0.28, 1.18, -0.02],     // right elbow
+        [-0.13, 0.55, -0.03],    // left knee
+        [0.13, 0.55, -0.03],     // right knee
+        [-0.13, 0.05, -0.10],    // left foot
+        [0.13, 0.05, -0.10],     // right foot
+    ];
+    for (t, p) in vr.body_trackers.iter_mut().zip(body_pts) {
+        t.active = true;
+        t.last_updated = Some(std::time::Instant::now());
+        t.pos = p;
+    }
 
     s.steamvr.vrserver_running = true;
     s.steamvr.driver_installed = true;

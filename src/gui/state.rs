@@ -50,6 +50,7 @@ pub enum Page {
     DpVr,
     Desktop,
     Tracking,
+    Fbt,
     SteamVr,
     Logs,
 }
@@ -61,12 +62,13 @@ impl Page {
         self != Page::DpVr || f.dpvr
     }
 
-    pub const ALL: [Page; 7] = [
+    pub const ALL: [Page; 8] = [
         Page::Overview,
         Page::Stream,
         Page::DpVr,
         Page::Desktop,
         Page::Tracking,
+        Page::Fbt,
         Page::SteamVr,
         Page::Logs,
     ];
@@ -78,6 +80,7 @@ impl Page {
             Page::DpVr => ("DP-VR", "DP-VR"),
             Page::Desktop => ("桌面与键鼠", "Desktop & Input"),
             Page::Tracking => ("面部与眼动", "Face & Eyes"),
+            Page::Fbt => ("全身追踪", "Full Body"),
             Page::SteamVr => ("SteamVR", "SteamVR"),
             Page::Logs => ("日志", "Logs"),
         };

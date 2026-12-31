@@ -93,6 +93,11 @@ glyph!(
     r#"<path d="M1.75 8C3.2 5.2 5.4 3.75 8 3.75S12.8 5.2 14.25 8C12.8 10.8 10.6 12.25 8 12.25S3.2 10.8 1.75 8Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/><circle cx="8" cy="8" r="2" stroke="currentColor" stroke-width="1.3" fill="none"/>"#
 );
 glyph!(
+    I_BODY,
+    "pc-body",
+    r#"<circle cx="8" cy="3.4" r="1.9" stroke="currentColor" stroke-width="1.3" fill="none"/><path d="M8 5.3V9.6M4.5 6.9L8 6.1L11.5 6.9M8 9.6L5.4 13.6M8 9.6L10.6 13.6" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" fill="none"/>"#
+);
+glyph!(
     I_VR,
     "pc-vr",
     r#"<path d="M2.5 5.5H13.5A1 1 0 0 1 14.5 6.5V10A1.5 1.5 0 0 1 13 11.5H10.6L8.9 9.6A1.2 1.2 0 0 0 7.1 9.6L5.4 11.5H3A1.5 1.5 0 0 1 1.5 10V6.5A1 1 0 0 1 2.5 5.5Z" stroke="currentColor" stroke-width="1.3" stroke-linejoin="round" fill="none"/>"#

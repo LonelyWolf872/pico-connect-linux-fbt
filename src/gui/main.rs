@@ -15,8 +15,8 @@ use rune_kit::{Button, ButtonVariant, Kit, SegmentedControl};
 
 use state::{Gui, Lang, Page};
 use ui::{
-    I_DESKTOP, I_DP, I_FACE, I_LOGS, I_MARK, I_OVERVIEW, I_POWER, I_STREAM, I_VR, dot, icon_el,
-    tone_color,
+    I_BODY, I_DESKTOP, I_DP, I_FACE, I_LOGS, I_MARK, I_OVERVIEW, I_POWER, I_STREAM, I_VR, dot,
+    icon_el, tone_color,
 };
 
 fn page_icon(p: Page) -> &'static rune::Icon {
@@ -26,6 +26,7 @@ fn page_icon(p: Page) -> &'static rune::Icon {
         Page::DpVr => &I_DP,
         Page::Desktop => &I_DESKTOP,
         Page::Tracking => &I_FACE,
+        Page::Fbt => &I_BODY,
         Page::SteamVr => &I_VR,
         Page::Logs => &I_LOGS,
     }
@@ -227,6 +228,7 @@ fn view(s: &Gui, cx: &mut Cx<Gui>) -> El {
         Page::DpVr => pages::dpvr::view(s, k),
         Page::Desktop => pages::desktop::view(s, k),
         Page::Tracking => pages::tracking::view(s, k, &mut layer),
+        Page::Fbt => pages::fbt::view(s, k),
         Page::SteamVr => pages::steamvr::view(s, k),
         Page::Logs => pages::logs::view(s, k),
     };

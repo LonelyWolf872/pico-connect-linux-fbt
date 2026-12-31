@@ -1,5 +1,6 @@
 pub mod desktop;
 pub mod dpvr;
+pub mod fbt;
 pub mod logs;
 pub mod overview;
 pub mod steamvr;
