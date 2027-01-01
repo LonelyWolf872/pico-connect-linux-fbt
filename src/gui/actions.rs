@@ -113,6 +113,10 @@ impl Gui {
     }
 
     pub fn push_tracking(&self) {
+        // Also for headsets that connect later: the commands only reach running sessions.
+        if let Some(h) = &self.core.handle {
+            h.set_live_config(&self.cfg);
+        }
         self.send(TrackingControlCmd::SetFaceTracking {
             enable: self.cfg.enable_face_tracking,
             mode: self.cfg.face_tracking_mode,

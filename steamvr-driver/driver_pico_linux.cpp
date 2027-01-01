@@ -6265,6 +6265,9 @@ public:
                                               role_.type);
         vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_InputProfilePath_String,
                                               "{htc}/input/vive_tracker_profile.json");
+        // Must match `controller_type` in that profile.
+        vr::VRProperties()->SetStringProperty(prop_container_, vr::Prop_ControllerType_String,
+                                              "vive_tracker");
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_DeviceClass_Int32,
                                              vr::TrackedDeviceClass_GenericTracker);
         vr::VRProperties()->SetInt32Property(prop_container_, vr::Prop_ControllerRoleHint_Int32,
@@ -6533,6 +6536,7 @@ private:
             }
 
             BridgeTrackingPacket pkt{};
+            bool version_mismatch = false;
             while (running_.load()) {
                 uint8_t* ptr = reinterpret_cast<uint8_t*>(&pkt);
                 size_t got = 0;
@@ -6556,6 +6560,7 @@ private:
                             log->Log("[pico_linux] bridge version mismatch, reconnecting\n");
                         }
                     }
+                    version_mismatch = true;
                     break;
                 }
                 bridge_mismatch_logged_ = false;
@@ -6621,6 +6626,8 @@ private:
                 if (sock_fd_ == fd) sock_fd_ = -1;
             }
             ::close(fd);
+            // The server sends a record as soon as we connect, so retrying at once would spin.
+            if (version_mismatch) std::this_thread::sleep_for(std::chrono::seconds(1));
         }
     }
 
